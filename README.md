@@ -4,8 +4,8 @@
 
 
 ## Снимки экрана
-![Результаты работы тестового приложения](./screenshots/Clipboard 1.png)
-![Результаты работы тестового приложения](./screenshots/Clipboard 1.png)
+![Результаты работы тестового приложения](screenshots/Clipboard 1.png)
+![Результаты работы тестового приложения](screenshots/Clipboard 1.png)
 
 
 # libXapian & docsWorker
