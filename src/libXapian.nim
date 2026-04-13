@@ -36,17 +36,19 @@ type
 # 🔢 КОНСТАНТЫ — Database flags
 # =============================================================================
 const
-  DB_CREATE_OR_OPEN*      = 1
-  DB_CREATE_OR_OVERWRITE* = 2
-  DB_CREATE*              = 3
-  DB_OPEN*                = 4
-  DB_NO_REVISION*         = 8
-  DB_DONT_CHECK_REVISION* = 16
-  DB_RETRY_LOCK*          = 32     ## >= 1.4.2
-  DB_BACKEND_GLASS*       = 0x100
-  DB_BACKEND_CHERT*       = 0x200  ## устарело в 1.4; в 1.5 удалено
-  DB_BACKEND_STUB*        = 0x400
-  DB_BACKEND_INMEMORY*    = 0x800
+  DB_CREATE_OR_OPEN*      = 0x00  ## Открыть или создать (по умолчанию)
+  DB_CREATE_OR_OVERWRITE* = 0x01  ## Создать или перезаписать существующую
+  DB_CREATE*              = 0x02  ## Только создать; ошибка если уже есть
+  DB_OPEN*                = 0x03  ## Только открыть; ошибка если нет
+  DB_NO_SYNC*             = 0x04  ## Не вызывать fdatasync/fsync при commit
+  DB_FULL_SYNC*           = 0x08  ## Попытаться обеспечить реальную запись на диск
+  DB_DANGEROUS*           = 0x10  ## In-place update (быстрее, без snapshot)
+  DB_NO_TERMLIST*         = 0x20  ## Не создавать таблицу термлистов
+  DB_RETRY_LOCK*          = 0x40  ## Ждать снятия блокировки записи (>= 1.4.2)
+  DB_BACKEND_GLASS*       = 0x100 ## Использовать glass backend
+  DB_BACKEND_CHERT*       = 0x200 ## Использовать chert backend (устарело в 1.4)
+  DB_BACKEND_STUB*        = 0x300 ## Открывать только stub-базы
+  DB_BACKEND_INMEMORY*    = 0x400 ## In-memory база (только WritableDatabase)
 
 # =============================================================================
 # 🔢 КОНСТАНТЫ — Query operators
@@ -74,7 +76,7 @@ const
 # 🔢 КОНСТАНТЫ — QueryParser flags
 # =============================================================================
 const
-  FLAG_DEFAULT*                 = 0     ## Нет флагов (Xapian::QueryParser::FLAG_DEFAULT = 0)
+  FLAG_DEFAULT*                 = 7      ## FLAG_PHRASE|FLAG_BOOLEAN|FLAG_LOVEHATE
   FLAG_BOOLEAN*                 = 1
   FLAG_PHRASE*                  = 2
   FLAG_LOVEHATE*                = 4
@@ -87,10 +89,10 @@ const
   FLAG_AUTO_SYNONYMS*           = 512
   FLAG_AUTO_MULTIWORD_SYNONYMS* = 1024
   FLAG_CJK_NGRAM*               = 2048
-  FLAG_ACCUMULATE*              = 4096   ## >= 1.4.18
-  FLAG_NO_POSITIONS*            = 8192   ## >= 1.4.23
+  FLAG_NGRAMS*                  = 2048   ## Псевдоним FLAG_CJK_NGRAM (>= 1.4.23)
+  FLAG_ACCUMULATE*              = 65536  ## >= 1.4.18: накапливать флаги между вызовами parse_query
+  FLAG_NO_POSITIONS*            = 0x20000 ## >= 1.4.23: не генерировать позиционную информацию
   FLAG_STEMMING*                = 262144 ## Явный стемминг при поиске (QueryParser::FLAG_STEMMING)
-  FLAG_NGRAMS*                  = FLAG_CJK_NGRAM
 
 # =============================================================================
 # 🔢 КОНСТАНТЫ — Stemming strategy
@@ -109,6 +111,16 @@ const
   DOCID_ORDER_ASCENDING*  = 0
   DOCID_ORDER_DESCENDING* = 1
   DOCID_ORDER_DONT_CARE*  = 2
+
+# =============================================================================
+# 🔢 КОНСТАНТЫ — MSet snippet flags
+# =============================================================================
+const
+  SNIPPET_BACKGROUND_MODEL*    = 1    ## Учитывать вес не-запросных термов
+  SNIPPET_EXHAUSTIVE*          = 2    ## Перебирать все кандидаты (точнее, медленнее)
+  SNIPPET_EMPTY_WITHOUT_MATCH* = 4    ## Вернуть "", если ни один терм не найден
+  SNIPPET_NGRAMS*              = 2048 ## CJK/ngram режим (>= 1.4.23)
+  SNIPPET_CJK_NGRAM*           = 2048 ## Псевдоним SNIPPET_NGRAMS
 
 # =============================================================================
 # 🔢 КОНСТАНТЫ — ESet flags
@@ -339,6 +351,22 @@ proc getWdfUpperBound*(db: XapianDatabase, term: cstring): XapianTermCount
     {.importcpp: "#.get_wdf_upper_bound(@)".}
 proc getDocument*(db: XapianDatabase, docid: XapianDocId): XapianDocument
     {.importcpp: "#.get_document(@)".}
+proc getDocument*(db: XapianDatabase, docid: XapianDocId,
+                  flags: cuint): XapianDocument
+    {.importcpp: "#.get_document(@)".}
+  ## flags: передайте DOC_ASSUME_VALID чтобы пропустить проверку существования.
+proc getTotalLength*(db: XapianDatabase): culonglong
+    {.importcpp: "#.get_total_length()".}
+  ## Суммарная длина всех документов в базе (добавлено в Xapian 1.4.5).
+proc getUniqueTerms*(db: XapianDatabase, did: XapianDocId): XapianTermCount
+    {.importcpp: "#.get_unique_terms(@)".}
+  ## Число уникальных термов в документе.
+proc getDocLength*(db: XapianDatabase, did: XapianDocId): XapianTermCount
+    {.importcpp: "#.get_doclength(@)".}
+  ## Длина документа (суммарный wdf всех термов).
+proc isLocked*(db: XapianDatabase): bool
+    {.importcpp: "#.locked()".}
+  ## Проверяет, заблокирована ли база для записи.
 
 # FIX: get_spelling_suggestion — правильное имя в Xapian 1.4.x
 proc getSpellingSuggestion*(db: XapianDatabase, word: cstring): cstring
@@ -451,6 +479,14 @@ proc getLastdocid*(db: XapianWritableDatabase): XapianDocId
     {.importcpp: "#.get_lastdocid()".}
 proc getAvlength*(db: XapianWritableDatabase): XapianWeightVal
     {.importcpp: "#.get_avlength()".}
+proc getTotalLength*(db: XapianWritableDatabase): culonglong
+    {.importcpp: "#.get_total_length()".}
+proc getUniqueTerms*(db: XapianWritableDatabase, did: XapianDocId): XapianTermCount
+    {.importcpp: "#.get_unique_terms(@)".}
+proc getDocLength*(db: XapianWritableDatabase, did: XapianDocId): XapianTermCount
+    {.importcpp: "#.get_doclength(@)".}
+proc isLocked*(db: XapianWritableDatabase): bool
+    {.importcpp: "#.locked()".}
 proc getTermfreq*(db: XapianWritableDatabase, term: cstring): XapianDbCount
     {.importcpp: "#.get_termfreq(@)".}
 proc termExists*(db: XapianWritableDatabase, term: cstring): bool
@@ -479,10 +515,48 @@ proc synonymsBegin*(db: XapianWritableDatabase, term: cstring): XapianTermIterat
     {.importcpp: "#.synonyms_begin(@)".}
 proc synonymsEnd*(db: XapianWritableDatabase, term: cstring): XapianTermIterator
     {.importcpp: "#.synonyms_end(@)".}
+proc synonymKeysBegin*(db: XapianWritableDatabase): XapianTermIterator
+    {.importcpp: "#.synonym_keys_begin()".}
+proc synonymKeysBegin*(db: XapianWritableDatabase, prefix: cstring): XapianTermIterator
+    {.importcpp: "#.synonym_keys_begin(@)".}
+proc synonymKeysEnd*(db: XapianWritableDatabase): XapianTermIterator
+    {.importcpp: "#.synonym_keys_end()".}
 proc metadataKeysBegin*(db: XapianWritableDatabase): XapianTermIterator
     {.importcpp: "#.metadata_keys_begin()".}
+proc metadataKeysBegin*(db: XapianWritableDatabase, prefix: cstring): XapianTermIterator
+    {.importcpp: "#.metadata_keys_begin(@)".}
 proc metadataKeysEnd*(db: XapianWritableDatabase): XapianTermIterator
     {.importcpp: "#.metadata_keys_end()".}
+proc getAveragelength*(db: XapianWritableDatabase): XapianWeightVal
+    {.importcpp: "#.get_average_length()".}
+proc getCollectionFreq*(db: XapianWritableDatabase, term: cstring): XapianTermCount
+    {.importcpp: "#.get_collection_freq(@)".}
+proc getValueFreq*(db: XapianWritableDatabase, slot: XapianSlot): XapianDbCount
+    {.importcpp: "#.get_value_freq(@)".}
+proc getValueLowerBound*(db: XapianWritableDatabase, slot: XapianSlot): cstring
+    {.importcpp: "(#.get_value_lower_bound(@)).c_str()".}
+proc getValueUpperBound*(db: XapianWritableDatabase, slot: XapianSlot): cstring
+    {.importcpp: "(#.get_value_upper_bound(@)).c_str()".}
+proc getDocumentLengthLowerBound*(db: XapianWritableDatabase): XapianDocLength
+    {.importcpp: "#.get_doclength_lower_bound()".}
+proc getDocumentLengthUpperBound*(db: XapianWritableDatabase): XapianDocLength
+    {.importcpp: "#.get_doclength_upper_bound()".}
+proc getWdfUpperBound*(db: XapianWritableDatabase, term: cstring): XapianTermCount
+    {.importcpp: "#.get_wdf_upper_bound(@)".}
+proc hasPositions*(db: XapianWritableDatabase): bool
+    {.importcpp: "#.has_positions()".}
+proc keepAlive*(db: XapianWritableDatabase)
+    {.importcpp: "#.keep_alive()".}
+proc getUUID*(db: XapianWritableDatabase): cstring
+    {.importcpp: "(#.get_uuid()).c_str()".}
+proc spellingBegin*(db: XapianWritableDatabase): XapianTermIterator
+    {.importcpp: "#.spellings_begin()".}
+proc spellingEnd*(db: XapianWritableDatabase): XapianTermIterator
+    {.importcpp: "#.spellings_end()".}
+proc valuestreamBegin*(db: XapianWritableDatabase, slot: XapianSlot): XapianValueIterator
+    {.importcpp: "#.valuestream_begin(@)".}
+proc valuestreamEnd*(db: XapianWritableDatabase, slot: XapianSlot): XapianValueIterator
+    {.importcpp: "#.valuestream_end(@)".}
 proc reopen*(db: var XapianWritableDatabase): bool
     {.importcpp: "#.reopen()".}
 proc close*(db: var XapianWritableDatabase)
@@ -862,6 +936,11 @@ proc clearMatchSpies*(e: var XapianEnquire)
     {.importcpp: "#.clear_matchspies()".}
 proc getDescription*(e: XapianEnquire): cstring
     {.importcpp: "(#.get_description()).c_str()".}
+proc setExpansionScheme*(e: var XapianEnquire, name: cstring,
+                          k: cdouble = 1.0)
+    {.importcpp: "#.set_expansion_scheme(@)".}
+  ## Задаёт схему взвешивания расширения запроса.
+  ## name: "bo1" (Bose-Einstein 1) или "prob"/"trad" (вероятностная, >= 1.4.26).
 
 # =============================================================================
 # 📊 MSET
@@ -895,8 +974,37 @@ proc convertToPercent*(m: XapianMSet, it: XapianMSetIterator): cint
     {.importcpp: "#.convert_to_percent(@)".}
 proc fetch*(m: XapianMSet, b, e: XapianMSetIterator)
     {.importcpp: "#.fetch(@)".}
+proc fetch*(m: XapianMSet, item: XapianMSetIterator)
+    {.importcpp: "#.fetch(@)".}
+  ## Prefetch-подсказка для одного элемента (удалённые/disk-based базы).
 proc fetch*(m: XapianMSet)
     {.importcpp: "#.fetch()".}
+proc getMSetTermFreq*(m: XapianMSet, term: cstring): XapianDbCount
+    {.importcpp: "#.get_termfreq(@)".}
+  ## Частота термa среди документов в выдаче (не в базе целиком).
+proc getMSetTermWeight*(m: XapianMSet, term: cstring): XapianWeightVal
+    {.importcpp: "#.get_termweight(@)".}
+  ## Вес терма в запросе, использованный при формировании выдачи.
+proc snippet*(m: XapianMSet, text: cstring,
+              length: csize_t,
+              flags: cuint,
+              hiStart: cstring,
+              hiEnd: cstring,
+              omit: cstring): cstring
+    {.importc: "xapian_mset_snippet", nodecl.}
+  ## Нативная генерация снипета через Xapian MSet::snippet() без стеммера.
+  ## Реализована в docsWorker.nim через {.emit.}.
+  ## flags: комбинация SNIPPET_BACKGROUND_MODEL | SNIPPET_EXHAUSTIVE и др.
+  ## Требует, чтобы в базе были сохранены позиции (indexPositions = true).
+proc snippetWithStem*(m: XapianMSet, text: cstring, stem: XapianStem,
+                      length: csize_t,
+                      flags: cuint,
+                      hiStart: cstring,
+                      hiEnd: cstring,
+                      omit: cstring): cstring
+    {.importc: "xapian_mset_snippet_stem", nodecl.}
+  ## Вариант snippet() с явным стеммером — для корректной работы с кириллицей.
+  ## Реализована в docsWorker.nim через {.emit.}.
 proc getDescription*(m: XapianMSet): cstring
     {.importcpp: "(#.get_description()).c_str()".}
 
@@ -915,6 +1023,13 @@ proc getCollapseKey*(it: XapianMSetIterator): cstring
     {.importcpp: "(#.get_collapse_key()).c_str()".}
 proc getCollapseCount*(it: XapianMSetIterator): XapianDocId
     {.importcpp: "#.get_collapse_count()".}
+proc getSortKey*(it: XapianMSetIterator): cstring
+    {.importcpp: """([&]() -> const char* {
+        thread_local std::string _buf;
+        _buf = #.get_sort_key();
+        return _buf.c_str();
+    }())""".}
+  ## Ключ сортировки для текущей позиции (если задана сортировка по значению/ключу).
 proc getDocId*(it: XapianMSetIterator): XapianDocId
     {.importcpp: "*#".}
   ## Разыменование MSetIterator возвращает docid
@@ -1109,8 +1224,6 @@ proc newDPHWeight*(): XapianDPHWeight
 # =============================================================================
 proc newValueCountMatchSpy*(slot: XapianSlot): XapianValueCountMatchSpy
     {.importcpp: "Xapian::ValueCountMatchSpy(@)", constructor.}
-proc getSlot*(spy: XapianValueCountMatchSpy): XapianSlot
-    {.importcpp: "#.get_slot()".}
 proc getTotal*(spy: XapianValueCountMatchSpy): XapianDbCount
     {.importcpp: "#.get_total()".}
 proc valuesBegin*(spy: XapianValueCountMatchSpy): XapianTermIterator
@@ -1220,6 +1333,105 @@ proc atEnd*(ps: XapianPostingSource): bool
     {.importcpp: "#.at_end()".}
 proc getDescription*(ps: XapianPostingSource): cstring
     {.importcpp: "(#.get_description()).c_str()".}
+
+# =============================================================================
+# 🌍 ГЕОПРОСТРАНСТВЕННЫЙ ПОИСК (xapian/geospatial.h)
+# =============================================================================
+type
+  XapianLatLongCoord*             {.importcpp: "Xapian::LatLongCoord",             nodecl.} = object
+  XapianLatLongCoords*            {.importcpp: "Xapian::LatLongCoords",            nodecl.} = object
+  XapianLatLongCoordsIterator*    {.importcpp: "Xapian::LatLongCoordsIterator",    nodecl.} = object
+  XapianLatLongMetric*            {.importcpp: "Xapian::LatLongMetric",            nodecl.} = object
+  XapianGreatCircleMetric*        {.importcpp: "Xapian::GreatCircleMetric",        nodecl.} = object
+  XapianLatLongDistancePostingSource* {.importcpp: "Xapian::LatLongDistancePostingSource", nodecl.} = object
+  XapianLatLongDistanceKeyMaker*  {.importcpp: "Xapian::LatLongDistanceKeyMaker",  nodecl.} = object
+
+# --- Утилиты конвертации ---
+proc milesToMetres*(miles: cdouble): cdouble
+    {.importcpp: "Xapian::miles_to_metres(@)".}
+  ## Конвертирует мили в метры.
+proc metresToMiles*(metres: cdouble): cdouble
+    {.importcpp: "Xapian::metres_to_miles(@)".}
+  ## Конвертирует метры в мили.
+
+# --- LatLongCoord ---
+proc newLatLongCoord*(): XapianLatLongCoord
+    {.importcpp: "Xapian::LatLongCoord()", constructor.}
+proc newLatLongCoord*(latitude, longitude: cdouble): XapianLatLongCoord
+    {.importcpp: "Xapian::LatLongCoord(@)", constructor.}
+proc serialise*(c: XapianLatLongCoord): cstring
+    {.importcpp: "(#.serialise()).c_str()".}
+proc getDescription*(c: XapianLatLongCoord): cstring
+    {.importcpp: "(#.get_description()).c_str()".}
+
+# --- LatLongCoords (коллекция координат) ---
+proc newLatLongCoords*(): XapianLatLongCoords
+    {.importcpp: "Xapian::LatLongCoords()", constructor.}
+proc newLatLongCoords*(coord: XapianLatLongCoord): XapianLatLongCoords
+    {.importcpp: "Xapian::LatLongCoords(@)", constructor.}
+proc append*(coords: var XapianLatLongCoords, coord: XapianLatLongCoord)
+    {.importcpp: "#.append(@)".}
+proc empty*(coords: XapianLatLongCoords): bool
+    {.importcpp: "#.empty()".}
+proc serialise*(coords: XapianLatLongCoords): cstring
+    {.importcpp: "(#.serialise()).c_str()".}
+proc getDescription*(coords: XapianLatLongCoords): cstring
+    {.importcpp: "(#.get_description()).c_str()".}
+proc coordsBegin*(coords: XapianLatLongCoords): XapianLatLongCoordsIterator
+    {.importcpp: "#.begin()".}
+proc coordsEnd*(coords: XapianLatLongCoords): XapianLatLongCoordsIterator
+    {.importcpp: "#.end()".}
+
+# --- LatLongCoordsIterator ---
+proc `==`*(a, b: XapianLatLongCoordsIterator): bool {.importcpp: "# == @".}
+proc `!=`*(a, b: XapianLatLongCoordsIterator): bool {.importcpp: "# != @".}
+proc inc*(it: var XapianLatLongCoordsIterator) {.importcpp: "++#".}
+
+# --- GreatCircleMetric (расстояние по большому кругу) ---
+proc newGreatCircleMetric*(): XapianGreatCircleMetric
+    {.importcpp: "Xapian::GreatCircleMetric()", constructor.}
+proc newGreatCircleMetric*(earthRadiusMetres: cdouble): XapianGreatCircleMetric
+    {.importcpp: "Xapian::GreatCircleMetric(@)", constructor.}
+
+# --- LatLongDistancePostingSource ---
+## Posting source для ранжирования по расстоянию от заданной точки.
+## Документы должны иметь сериализованный LatLongCoords в слоте slot.
+## Используйте serialise(coords).c_str() для записи в addValue().
+proc newLatLongDistancePostingSource*(slot: XapianSlot,
+    coords: XapianLatLongCoords, maxRange: cdouble = 0.0): XapianLatLongDistancePostingSource
+    {.importcpp: "Xapian::LatLongDistancePostingSource(@)", constructor.}
+proc newLatLongDistancePostingSource*(slot: XapianSlot,
+    coords: XapianLatLongCoords, metric: XapianGreatCircleMetric,
+    maxRange: cdouble = 0.0): XapianLatLongDistancePostingSource
+    {.importcpp: "Xapian::LatLongDistancePostingSource(@)", constructor.}
+
+# --- LatLongDistanceKeyMaker ---
+## KeyMaker для сортировки результатов по возрастанию расстояния от точки.
+proc newLatLongDistanceKeyMaker*(slot: XapianSlot,
+    coords: XapianLatLongCoords): XapianLatLongDistanceKeyMaker
+    {.importcpp: "Xapian::LatLongDistanceKeyMaker(@)", constructor.}
+proc newLatLongDistanceKeyMaker*(slot: XapianSlot,
+    coords: XapianLatLongCoords,
+    metric: XapianGreatCircleMetric): XapianLatLongDistanceKeyMaker
+    {.importcpp: "Xapian::LatLongDistanceKeyMaker(@)", constructor.}
+proc newLatLongDistanceKeyMaker*(slot: XapianSlot,
+    coords: XapianLatLongCoords, metric: XapianGreatCircleMetric,
+    defDist: cdouble): XapianLatLongDistanceKeyMaker
+    {.importcpp: "Xapian::LatLongDistanceKeyMaker(@)", constructor.}
+
+proc newQueryFromPostingSource*(ps: ptr XapianLatLongDistancePostingSource): XapianQuery
+    {.importcpp: "Xapian::Query(reinterpret_cast<Xapian::PostingSource*>(#))", constructor.}
+  ## Оборачивает LatLongDistancePostingSource в Query для геопоиска.
+  ## ps должен оставаться живым всё время жизни созданного Query и Enquire:
+  ## держите его на стеке в той же proc, что вызывает getMSet().
+
+# =============================================================================
+# 🔢 КОНСТАНТЫ — Document flags
+# =============================================================================
+const
+  DOC_ASSUME_VALID* = 1
+    ## Передаётся в get_document(did, flags) для пропуска проверки
+    ## существования документа — небольшое ускорение когда docid заведомо верен.
 
 {.pop.}
 

@@ -72,6 +72,39 @@ extern "C" {
       return 0;
     }
   }
+
+  /* MSet::snippet() без стеммера.
+     Возвращает указатель на thread_local буфер — действителен до следующего
+     вызова этой функции в том же потоке. */
+  const char* xapian_mset_snippet(const Xapian::MSet* mset,
+                                   const char* text,
+                                   size_t length,
+                                   unsigned flags,
+                                   const char* hi_start,
+                                   const char* hi_end,
+                                   const char* omit) {
+    static thread_local std::string _snip_buf;
+    _snip_buf = mset->snippet(std::string(text), length, Xapian::Stem(),
+                               flags, std::string(hi_start),
+                               std::string(hi_end), std::string(omit));
+    return _snip_buf.c_str();
+  }
+
+  /* MSet::snippet() с явным стеммером (передаётся по значению). */
+  const char* xapian_mset_snippet_stem(const Xapian::MSet* mset,
+                                        const char* text,
+                                        Xapian::Stem stem,
+                                        size_t length,
+                                        unsigned flags,
+                                        const char* hi_start,
+                                        const char* hi_end,
+                                        const char* omit) {
+    static thread_local std::string _snip_buf;
+    _snip_buf = mset->snippet(std::string(text), length, stem,
+                               flags, std::string(hi_start),
+                               std::string(hi_end), std::string(omit));
+    return _snip_buf.c_str();
+  }
 }
 """.}
 
@@ -128,6 +161,19 @@ proc replaceDocumentSafe(db: var XapianWritableDatabase,
                           doc: XapianDocument): XapianDocId
   {.importc: "xapian_replace_doc_safe", nodecl.}
 
+# MSet::snippet() мосты — реализованы в {.emit.} выше как extern "C".
+# Nim передаёт XapianMSet по значению; функции принимают его по указателю,
+# поэтому вызов идёт через addr чтобы не копировать объект.
+proc msetSnippetC(mset: ptr XapianMSet, text: cstring,
+                  length: csize_t, flags: cuint,
+                  hiStart, hiEnd, omit: cstring): cstring
+  {.importc: "xapian_mset_snippet", nodecl.}
+
+proc msetSnippetStemC(mset: ptr XapianMSet, text: cstring,
+                      stem: XapianStem, length: csize_t, flags: cuint,
+                      hiStart, hiEnd, omit: cstring): cstring
+  {.importc: "xapian_mset_snippet_stem", nodecl.}
+
 type XapianCppError* = object of CatchableError
 
 proc raiseIfXapianError*() {.inline.} =
@@ -148,6 +194,9 @@ const
   SLOT_TITLE* = XapianSlot(3)
   SLOT_LANG*  = XapianSlot(4)
   SLOT_TYPE*  = XapianSlot(5)
+  SLOT_GEO*   = XapianSlot(6)
+    ## Слот для хранения сериализованного LatLongCoords.
+    ## Заполняется через addGeoValue(); используется searchByGeo().
 
 const
   PREFIX_PATH*  = "P"
@@ -169,13 +218,14 @@ type
     smNear       ## Слова рядом
 
   SortMode* = enum
-    smRelevance  ## По убыванию веса (по умолчанию)
-    smDateAsc    ## По дате, сначала старые
-    smDateDesc   ## По дате, сначала новые
-    smSizeAsc    ## По размеру, сначала маленькие
-    smSizeDesc   ## По размеру, сначала большие
-    smAlphaAsc   ## Путь A→Z
-    smAlphaDesc  ## Путь Z→A
+    smRelevance   ## По убыванию веса (по умолчанию)
+    smDateAsc     ## По дате, сначала старые
+    smDateDesc    ## По дате, сначала новые
+    smSizeAsc     ## По размеру, сначала маленькие
+    smSizeDesc    ## По размеру, сначала большие
+    smAlphaAsc    ## Путь A→Z
+    smAlphaDesc   ## Путь Z→A
+    smGeoProximity ## По расстоянию от заданной точки (требует KeyMaker)
 
   OutputFormat* = enum
     ofTable     ## Таблица для терминала
@@ -195,31 +245,40 @@ type
     wsDPH       ## DPH
 
   IndexOptions* = object
-    stemLang*:       string
-    maxResults*:     int
-    chunkSize*:      int
-    ignoreHidden*:   bool
-    followSymlinks*: bool
-    extensions*:     seq[string]
-    ignoreDirs*:     seq[string]
-    minFileSize*:    int64
-    maxFileSize*:    int64
-    weightScheme*:   WeightScheme
-    indexPositions*: bool
+    stemLang*:         string
+    maxResults*:       int
+    chunkSize*:        int
+    ignoreHidden*:     bool
+    followSymlinks*:   bool
+    extensions*:       seq[string]
+    ignoreDirs*:       seq[string]
+    minFileSize*:      int64
+    maxFileSize*:      int64
+    weightScheme*:     WeightScheme
+    indexPositions*:   bool
+    useNativeSnippet*: bool
+      ## Если true — использовать MSet::snippet() вместо ручного generateSnippet().
+      ## Требует indexPositions = true; даёт более точные снипеты с подсветкой.
+    snippetLength*:    int
+      ## Максимальная длина снипета в байтах при useNativeSnippet = true (по умолчанию 300).
 
   SearchResult* = object
-    docId*:    uint64
-    path*:     string
-    title*:    string
-    snippet*:  string
-    score*:    float
-    percent*:  int
-    rank*:     uint64
-    fileSize*: int64
-    modified*: string
-    lang*:     string
-    fileType*: string
-    metadata*: Table[string, string]
+    docId*:         uint64
+    path*:          string
+    title*:         string
+    snippet*:       string
+    score*:         float
+    percent*:       int
+    rank*:          uint64
+    fileSize*:      int64
+    modified*:      string
+    lang*:          string
+    fileType*:      string
+    metadata*:      Table[string, string]
+    matchingTerms*: seq[string]
+      ## Список совпавших термов запроса (заполняется при collectResults с withTerms=true).
+    geoDistance*:   float
+      ## Расстояние в метрах от точки запроса (заполняется searchByGeo).
 
   SearchStats* = object
     totalLower*:     uint64
@@ -258,13 +317,15 @@ type
 # =============================================================================
 proc defaultIndexOptions*(): IndexOptions =
   IndexOptions(
-    stemLang:       "russian",
-    maxResults:     50,
-    chunkSize:      65_536,
-    ignoreHidden:   true,
-    followSymlinks: false,
-    weightScheme:   wsBM25,
-    indexPositions: true,
+    stemLang:         "russian",
+    maxResults:       50,
+    chunkSize:        65_536,
+    ignoreHidden:     true,
+    followSymlinks:   false,
+    weightScheme:     wsBM25,
+    indexPositions:   true,
+    useNativeSnippet: false,
+    snippetLength:    300,
     minFileSize:    1,
     maxFileSize:    0,
     extensions: @[
@@ -668,7 +729,12 @@ proc filterQuery*(main, filter: XapianQuery): XapianQuery = queryFilter(main, fi
 # 5. ВЫПОЛНЕНИЕ ПОИСКА
 # =============================================================================
 
-proc collectResults(mset: XapianMSet, limit: int): seq[SearchResult] =
+proc collectResults(mset: var XapianMSet, limit: int,
+                    stem: var XapianStem,
+                    useNativeSnippet: bool = false,
+                    snippetLength: int = 300,
+                    withTerms: bool = false,
+                    enq: ptr XapianEnquire = nil): seq[SearchResult] =
   result = @[]
   var it    = msetBegin(mset)
   let eIt   = msetEnd(mset)
@@ -691,39 +757,69 @@ proc collectResults(mset: XapianMSet, limit: int): seq[SearchResult] =
     let slotType  = getValue(doc, SLOT_TYPE);  r.fileType = $slotType
     let rawData   = getData(doc)
     let data      = $rawData
-    r.snippet  = generateSnippet(data, "", 200)
+    if useNativeSnippet and data.len > 0:
+      # MSet::snippet() использует позиционную информацию из индекса
+      # и стемминг для точного совпадения с запросом; поддерживает HTML-разметку.
+      # Вызываем через C-мост (extern "C"), передавая MSet по указателю.
+      r.snippet = $msetSnippetStemC(addr mset, data.cstring, stem,
+                                    csize_t(snippetLength),
+                                    cuint(SNIPPET_BACKGROUND_MODEL or SNIPPET_EXHAUSTIVE),
+                                    "<b>", "</b>", "...")
+    else:
+      r.snippet  = generateSnippet(data, "", 200)
     let sizeStr = $getValue(doc, SLOT_SIZE)
     if sizeStr.len > 0:
       try: r.fileSize = sortableUnserialise(sizeStr.cstring).int64
       except CatchableError: discard
+    # Совпавшие термы запроса (только если запрошено и Enquire доступен)
+    if withTerms and enq != nil:
+      r.matchingTerms = @[]
+      var tit = getMatchingTermsBegin(enq[], it)
+      let te  = getMatchingTermsEnd(enq[], it)
+      while tit != te:
+        r.matchingTerms.add $getTerm(tit)
+        inc(tit)
     result.add r
     inc(it)
     inc count
 
 proc searchQuery*(db: XapianDatabase, query: XapianQuery,
+                  stem: var XapianStem,
                   first: int = 0, maxItems: int = 50,
                   checkAtLeast: int = 0,
                   sortMode: SortMode = smRelevance,
                   sortSlot: XapianSlot = SLOT_MTIME,
-                  scheme: WeightScheme = wsBM25
+                  scheme: WeightScheme = wsBM25,
+                  useNativeSnippet: bool = false,
+                  snippetLength: int = 300,
+                  withTerms: bool = false,
+                  geoKeyMaker: ptr XapianLatLongDistanceKeyMaker = nil
                  ): (seq[SearchResult], SearchStats) =
   ## Низкоуровневый поиск с готовым запросом.
+  ## geoKeyMaker: если задан, сортировка smGeoProximity переключается на него.
   var enq = newEnquire(db)
   setQuery(enq, query)
   applyWeightScheme(enq, scheme)
   case sortMode
-  of smRelevance: setDocidOrder(enq, DOCID_ORDER_DONT_CARE)
-  of smDateDesc:  setSortByValueThenRelevance(enq, SLOT_MTIME, false)
-  of smDateAsc:   setSortByValueThenRelevance(enq, SLOT_MTIME, true)
-  of smSizeDesc:  setSortByValueThenRelevance(enq, SLOT_SIZE, false)
-  of smSizeAsc:   setSortByValueThenRelevance(enq, SLOT_SIZE, true)
-  of smAlphaAsc:  setSort(enq, SLOT_PATH, true)
-  of smAlphaDesc: setSort(enq, SLOT_PATH, false)
+  of smRelevance:    setDocidOrder(enq, DOCID_ORDER_DONT_CARE)
+  of smDateDesc:     setSortByValueThenRelevance(enq, SLOT_MTIME, false)
+  of smDateAsc:      setSortByValueThenRelevance(enq, SLOT_MTIME, true)
+  of smSizeDesc:     setSortByValueThenRelevance(enq, SLOT_SIZE, false)
+  of smSizeAsc:      setSortByValueThenRelevance(enq, SLOT_SIZE, true)
+  of smAlphaAsc:     setSort(enq, SLOT_PATH, true)
+  of smAlphaDesc:    setSort(enq, SLOT_PATH, false)
+  of smGeoProximity:
+    if geoKeyMaker != nil:
+      setSortByKey(enq, cast[ptr XapianKeyMaker](geoKeyMaker), true)
+    else:
+      setDocidOrder(enq, DOCID_ORDER_DONT_CARE)
   let t0   = cpuTime()
-  let mset = getMSet(enq, XapianDbCount(first), XapianDbCount(maxItems),
+  var mset = getMSet(enq, XapianDbCount(first), XapianDbCount(maxItems),
                      XapianDbCount(max(checkAtLeast, maxItems * 3)))
   let elapsed = (cpuTime() - t0) * 1000.0
-  let results = collectResults(mset, maxItems)
+  let results = collectResults(mset, maxItems, stem, useNativeSnippet,
+                               snippetLength, withTerms,
+                               if withTerms: addr enq else: nil)
   let stats = SearchStats(
     totalLower:     getMatchesLowerBound(mset).uint64,
     totalEstimated: getMatchesEstimated(mset).uint64,
@@ -737,14 +833,18 @@ proc searchQuery*(db: XapianDatabase, query: XapianQuery,
 proc search*(w: SearchWorker, queryStr: string,
              mode: SearchMode = smExact,
              first: int = 0, limit: int = -1,
-             sortMode: SortMode = smRelevance
+             sortMode: SortMode = smRelevance,
+             withTerms: bool = false
             ): (seq[SearchResult], SearchStats) =
   ## Главная функция поиска для SearchWorker.
   let lim   = if limit > 0: limit else: w.opts.maxResults
   let query = buildXapianQuery(w.qparser, w.stem, queryStr, mode)
-  var (results, stats) = searchQuery(w.db, query, first, lim,
+  var (results, stats) = searchQuery(w.db, query, w.stem, first, lim,
                                      sortMode = sortMode,
-                                     scheme = w.opts.weightScheme)
+                                     scheme = w.opts.weightScheme,
+                                     useNativeSnippet = w.opts.useNativeSnippet,
+                                     snippetLength = w.opts.snippetLength,
+                                     withTerms = withTerms)
   # FIX: getSpellingSuggestion — правильное имя для Xapian 1.4.x
   stats.correctedQuery = $getSpellingSuggestion(w.db, queryStr.cstring)
   (results, stats)
@@ -752,16 +852,20 @@ proc search*(w: SearchWorker, queryStr: string,
 proc search*(w: IndexWorker, queryStr: string,
              mode: SearchMode = smExact,
              first: int = 0, limit: int = -1,
-             sortMode: SortMode = smRelevance
+             sortMode: SortMode = smRelevance,
+             withTerms: bool = false
             ): (seq[SearchResult], SearchStats) =
   let lim   = if limit > 0: limit else: w.opts.maxResults
   var roDB  = newDatabase(w.dbPath.cstring)
   var tmpQP = newQueryParser()
   setupQueryParser(tmpQP, roDB, w.stem)
   let query = buildXapianQuery(tmpQP, w.stem, queryStr, mode)
-  var (results, stats) = searchQuery(roDB, query, first, lim,
+  var (results, stats) = searchQuery(roDB, query, w.stem, first, lim,
                                      sortMode = sortMode,
-                                     scheme = w.opts.weightScheme)
+                                     scheme = w.opts.weightScheme,
+                                     useNativeSnippet = w.opts.useNativeSnippet,
+                                     snippetLength = w.opts.snippetLength,
+                                     withTerms = withTerms)
   stats.correctedQuery = $getSpellingSuggestion(roDB, queryStr.cstring)
   (results, stats)
 
@@ -769,27 +873,27 @@ proc searchByField*(w: SearchWorker, field, value: string,
                     limit: int = -1): (seq[SearchResult], SearchStats) =
   let lim = if limit > 0: limit else: w.opts.maxResults
   let q   = buildFieldQuery(w.qparser, field, value)
-  searchQuery(w.db, q, 0, lim)
+  searchQuery(w.db, q, w.stem, 0, lim)
 
 proc searchByPath*(w: SearchWorker,
                    pathPattern: string): (seq[SearchResult], SearchStats) =
   ## Поиск по SLOT_PATH через ValueGE — работает с любыми символами в пути.
   let q = newQueryValueGe(SLOT_PATH, pathPattern.cstring)
-  searchQuery(w.db, q, 0, w.opts.maxResults)
+  searchQuery(w.db, q, w.stem, 0, w.opts.maxResults)
 
 proc searchByExtension*(w: SearchWorker, ext: string,
                         limit: int = -1): (seq[SearchResult], SearchStats) =
   let lim = if limit > 0: limit else: w.opts.maxResults
-  searchQuery(w.db, buildExtensionQuery(ext), 0, lim)
+  searchQuery(w.db, buildExtensionQuery(ext), w.stem, 0, lim)
 
 proc searchByDateRange*(w: SearchWorker,
                         after, before: string): (seq[SearchResult], SearchStats) =
   ## Формат: "yyyyMMddHHmmss"
-  searchQuery(w.db, buildDateRangeQuery(after, before), 0, w.opts.maxResults)
+  searchQuery(w.db, buildDateRangeQuery(after, before), w.stem, 0, w.opts.maxResults)
 
 proc searchBySize*(w: SearchWorker,
                    minBytes, maxBytes: int64): (seq[SearchResult], SearchStats) =
-  searchQuery(w.db, buildSizeRangeQuery(minBytes, maxBytes), 0, w.opts.maxResults)
+  searchQuery(w.db, buildSizeRangeQuery(minBytes, maxBytes), w.stem, 0, w.opts.maxResults)
 
 proc searchCombined*(w: SearchWorker, textQuery: string,
                      ext: string = "", dateAfter: string = "",
@@ -805,7 +909,7 @@ proc searchCombined*(w: SearchWorker, textQuery: string,
     let da = if dateAfter.len  > 0: dateAfter  else: "00000000000000"
     let db = if dateBefore.len > 0: dateBefore else: "99991231235959"
     q = filterQuery(q, buildDateRangeQuery(da, db))
-  searchQuery(w.db, q, 0, lim)
+  searchQuery(w.db, q, w.stem, 0, lim)
 
 proc getDocument*(w: SearchWorker, docId: uint64): Option[SearchResult] =
   try:
@@ -869,6 +973,148 @@ proc expandQuery*(w: SearchWorker, query: XapianQuery,
     if t.len > 0 and t[0] notin boolPrefixes:
       result.add t
     inc(it)
+
+proc getMatchingTerms*(w: SearchWorker, query: XapianQuery,
+                       docId: uint64): seq[string] =
+  ## Возвращает список термов из query, которые встретились в документе docId.
+  ## Требует наличия таблицы термлистов (не совместимо с DB_NO_TERMLIST).
+  var enq = newEnquire(w.db)
+  setQuery(enq, query)
+  # getMSet нужен перед get_matching_terms: Enquire должен выполнить поиск.
+  # Ищем только один документ чтобы минимизировать накладные расходы.
+  discard getMSet(enq, XapianDbCount(0), XapianDbCount(1))
+  result = @[]
+  var it = getMatchingTermsBegin(enq, XapianDocId(docId))
+  let e  = getMatchingTermsEnd(enq, XapianDocId(docId))
+  while it != e:
+    result.add $getTerm(it)
+    inc(it)
+
+proc searchWithExpansion*(w: SearchWorker, queryStr: string,
+                          mode: SearchMode = smExact,
+                          firstPassLimit: int = 10,
+                          finalLimit: int = -1
+                         ): (seq[SearchResult], SearchStats) =
+  ## Двухпроходной поиск с автоматическим расширением запроса (PRF).
+  ## 1-й проход: получить top-N результатов.
+  ## 2-й проход: расширить запрос через ESet и повторить поиск.
+  let lim = if finalLimit > 0: finalLimit else: w.opts.maxResults
+  # Первый проход
+  let baseQuery = buildXapianQuery(w.qparser, w.stem, queryStr, mode)
+  let (firstResults, _) = searchQuery(w.db, baseQuery, w.stem,
+                                       0, firstPassLimit,
+                                       scheme = w.opts.weightScheme)
+  if firstResults.len == 0:
+    return (firstResults, SearchStats())
+  # Расширение: берём id первых результатов как relevance set
+  let topIds = firstResults.mapIt(it.docId)
+  let expanded = expandQuery(w, baseQuery, topIds, maxTerms = 5)
+  if expanded.len == 0:
+    return searchQuery(w.db, baseQuery, w.stem, 0, lim,
+                       scheme = w.opts.weightScheme,
+                       useNativeSnippet = w.opts.useNativeSnippet,
+                       snippetLength = w.opts.snippetLength)
+  # Строим расширенный запрос: OR оригинального и новых термов
+  var expandedQuery = baseQuery
+  for term in expanded:
+    expandedQuery = queryOr(expandedQuery, newQuery(term.cstring))
+  var (results, stats) = searchQuery(w.db, expandedQuery, w.stem, 0, lim,
+                                      scheme = w.opts.weightScheme,
+                                      useNativeSnippet = w.opts.useNativeSnippet,
+                                      snippetLength = w.opts.snippetLength)
+  stats.correctedQuery = $getSpellingSuggestion(w.db, queryStr.cstring)
+  (results, stats)
+
+# =============================================================================
+# 5б. ГЕОПРОСТРАНСТВЕННЫЙ ПОИСК
+# =============================================================================
+
+proc addGeoValue*(doc: var XapianDocument, lat, lon: float,
+                  slot: XapianSlot = SLOT_GEO) =
+  ## Записывает координаты точки в слот документа в формате LatLongCoords.
+  ## Вызывайте перед indexDocument/replaceDocument для геопоиска.
+  ## Пример: addGeoValue(doc, 55.7558, 37.6176)  # Москва
+  var coord  = newLatLongCoord(lat.cdouble, lon.cdouble)
+  var coords = newLatLongCoords(coord)
+  # serialise() возвращает std::string; .c_str() даёт указатель на него.
+  # addValue копирует байты немедленно — dangling pointer не возникает.
+  addValue(doc, slot, serialise(coords))
+
+proc indexDocumentWithGeo*(w: IndexWorker, path: string, content: string,
+                            lat, lon: float,
+                            title: string = "",
+                            lang: string = ""): XapianDocId {.discardable.} =
+  ## Индексирует документ с географической координатой.
+  ## Координата сохраняется в SLOT_GEO и доступна для searchByGeo().
+  var meta = DocMeta(
+    path:     path,
+    title:    if title.len > 0: title else: splitFile(path).name,
+    fileType: splitFile(path).ext.toLowerAscii,
+    lang:     if lang.len > 0: lang else: w.opts.stemLang,
+    mtime:    format(now(), "yyyyMMddHHmmss"),
+    hash:     toHex(hash(path) and 0x7FFFFFFF)
+  )
+  var doc = buildDocument(w, meta, content)
+  addGeoValue(doc, lat, lon)
+  result = replaceDocumentSafe(w.db, (PREFIX_HASH & meta.hash).cstring, doc)
+  raiseIfXapianError()
+
+proc searchByGeo*(w: SearchWorker, lat, lon: float,
+                  radiusMetres: float,
+                  textQuery: string = "",
+                  mode: SearchMode = smExact,
+                  limit: int = -1,
+                  sortByDistance: bool = true
+                 ): (seq[SearchResult], SearchStats) =
+  ## Поиск документов в радиусе radiusMetres метров от точки (lat, lon).
+  ## Опционально комбинируется с текстовым запросом textQuery.
+  ## sortByDistance = true: сортировка по возрастанию расстояния.
+  ##
+  ## Требует: документы проиндексированы с addGeoValue() / indexDocumentWithGeo().
+  let lim = if limit > 0: limit else: w.opts.maxResults
+  var center = newLatLongCoords(newLatLongCoord(lat.cdouble, lon.cdouble))
+  var metric = newGreatCircleMetric()
+
+  # LatLongDistancePostingSource ограничивает выдачу документами в радиусе
+  # и присваивает вес обратно пропорциональный расстоянию.
+  # Объект должен жить всё время работы Enquire — держим его на стеке.
+  var geoSource = newLatLongDistancePostingSource(
+    SLOT_GEO, center, metric, radiusMetres.cdouble)
+  # Xapian::Query принимает PostingSource* — используем reinterpret_cast
+  let geoQuery = newQueryFromPostingSource(addr geoSource)
+
+  # Если задан текстовый запрос — фильтруем гео-результаты через AND
+  let finalQuery =
+    if textQuery.len > 0:
+      queryAnd(buildXapianQuery(w.qparser, w.stem, textQuery, mode), geoQuery)
+    else:
+      geoQuery
+
+  var enq = newEnquire(w.db)
+  setQuery(enq, finalQuery)
+  applyWeightScheme(enq, w.opts.weightScheme)
+
+  # Сортировка по расстоянию через KeyMaker (независимо от веса)
+  var keyMaker = newLatLongDistanceKeyMaker(SLOT_GEO, center, metric)
+  if sortByDistance:
+    setSortByKey(enq, cast[ptr XapianKeyMaker](addr keyMaker), true)
+
+  let t0   = cpuTime()
+  var mset = getMSet(enq, XapianDbCount(0), XapianDbCount(lim),
+                     XapianDbCount(lim * 3))
+  let elapsed = (cpuTime() - t0) * 1000.0
+  var stem = w.stem
+  let results = collectResults(mset, lim, stem,
+                               w.opts.useNativeSnippet, w.opts.snippetLength)
+  let stats = SearchStats(
+    totalLower:     getMatchesLowerBound(mset).uint64,
+    totalEstimated: getMatchesEstimated(mset).uint64,
+    totalUpper:     getMatchesUpperBound(mset).uint64,
+    returnedCount:  results.len,
+    queryTimeMs:    elapsed,
+    maxWeight:      getMaxAttained(mset)
+  )
+  (results, stats)
 
 # =============================================================================
 # 6. СНИПЕТЫ И ПОДСВЕТКА
@@ -1051,13 +1297,14 @@ proc countByField*(results: seq[SearchResult],
 
 proc sortResults*(results: var seq[SearchResult], mode: SortMode) =
   case mode
-  of smRelevance: sort(results, proc(a, b: SearchResult): int = cmp(b.score, a.score))
-  of smAlphaAsc:  sort(results, proc(a, b: SearchResult): int = cmp(a.path, b.path))
-  of smAlphaDesc: sort(results, proc(a, b: SearchResult): int = cmp(b.path, a.path))
-  of smDateDesc:  sort(results, proc(a, b: SearchResult): int = cmp(b.modified, a.modified))
-  of smDateAsc:   sort(results, proc(a, b: SearchResult): int = cmp(a.modified, b.modified))
-  of smSizeDesc:  sort(results, proc(a, b: SearchResult): int = cmp(b.fileSize, a.fileSize))
-  of smSizeAsc:   sort(results, proc(a, b: SearchResult): int = cmp(a.fileSize, b.fileSize))
+  of smRelevance:    sort(results, proc(a, b: SearchResult): int = cmp(b.score, a.score))
+  of smAlphaAsc:     sort(results, proc(a, b: SearchResult): int = cmp(a.path, b.path))
+  of smAlphaDesc:    sort(results, proc(a, b: SearchResult): int = cmp(b.path, a.path))
+  of smDateDesc:     sort(results, proc(a, b: SearchResult): int = cmp(b.modified, a.modified))
+  of smDateAsc:      sort(results, proc(a, b: SearchResult): int = cmp(a.modified, b.modified))
+  of smSizeDesc:     sort(results, proc(a, b: SearchResult): int = cmp(b.fileSize, a.fileSize))
+  of smSizeAsc:      sort(results, proc(a, b: SearchResult): int = cmp(a.fileSize, b.fileSize))
+  of smGeoProximity: sort(results, proc(a, b: SearchResult): int = cmp(a.geoDistance, b.geoDistance))
 
 proc filterByScore*(results: seq[SearchResult],
                     minPercent: int = 0,
@@ -1108,7 +1355,18 @@ proc getIndexStats*(w: IndexWorker): tuple[docs: uint64, avgLen: float,
 
 proc printIndexStats*(w: IndexWorker) =
   let (docs, avgLen, terms) = getIndexStats(w)
-  echo &"📊 Индекс: {docs} документов | {terms} термов | Средняя длина: {avgLen:.1f}"
+  let totalLen = getTotalLength(w.db).uint64
+  echo &"📊 Индекс: {docs} документов | {terms} термов | Средняя длина: {avgLen:.1f} | Суммарная длина: {totalLen}"
+
+proc getDatabaseInfo*(w: SearchWorker): tuple[
+    docs: uint64, avgLen: float, totalLength: uint64,
+    uuid: string, hasPositions: bool] =
+  ## Возвращает сводную информацию о базе (только чтение).
+  result.docs         = getDoccount(w.db).uint64
+  result.avgLen       = getAvlength(w.db)
+  result.totalLength  = getTotalLength(w.db).uint64
+  result.uuid         = $getUUID(w.db)
+  result.hasPositions = hasPositions(w.db)
 
 proc validateIndex*(w: IndexWorker): bool = getDoccount(w.db) > 0
 proc validateIndex*(w: SearchWorker): bool = getDoccount(w.db) > 0
@@ -1122,6 +1380,75 @@ proc parseQueryString*(w: SearchWorker, raw: string,
 
 proc getStemLanguages*(): string =
   $getAvailableLanguages()
+
+proc getMSetTermInfo*(w: SearchWorker, queryStr: string,
+                      mode: SearchMode = smExact
+                     ): Table[string, tuple[freq: uint64, weight: float]] =
+  ## Возвращает частоту и вес каждого терма запроса в последней выдаче.
+  ## Полезно для отладки весовой функции и анализа релевантности.
+  result = initTable[string, tuple[freq: uint64, weight: float]]()
+  let query = buildXapianQuery(w.qparser, w.stem, queryStr, mode)
+  var enq = newEnquire(w.db)
+  setQuery(enq, query)
+  var mset = getMSet(enq, XapianDbCount(0), XapianDbCount(w.opts.maxResults))
+  var it = getTermsBegin(w.qparser)
+  let e  = getTermsEnd(w.qparser)
+  while it != e:
+    let t = $getTerm(it)
+    let freq   = getMSetTermFreq(mset, t.cstring).uint64
+    let weight = getMSetTermWeight(mset, t.cstring)
+    result[t] = (freq: freq, weight: weight)
+    inc(it)
+
+proc iterateMetadataKeys*(w: SearchWorker,
+                           prefix: string = ""): seq[string] =
+  ## Перечисляет все ключи пользовательских метаданных базы.
+  result = @[]
+  var it = if prefix.len > 0: metadataKeysBegin(w.db, prefix.cstring)
+           else:               metadataKeysBegin(w.db)
+  let e  = metadataKeysEnd(w.db)
+  while it != e:
+    result.add $getTerm(it)
+    inc(it)
+
+proc iterateMetadataKeys*(w: IndexWorker,
+                           prefix: string = ""): seq[string] =
+  ## Перечисляет все ключи пользовательских метаданных базы (writable).
+  result = @[]
+  var it = if prefix.len > 0: metadataKeysBegin(w.db, prefix.cstring)
+           else:               metadataKeysBegin(w.db)
+  let e  = metadataKeysEnd(w.db)
+  while it != e:
+    result.add $getTerm(it)
+    inc(it)
+
+proc iterateSynonymKeys*(w: SearchWorker,
+                          prefix: string = ""): seq[string] =
+  ## Перечисляет все термы, для которых заданы синонимы.
+  result = @[]
+  var it = if prefix.len > 0: synonymKeysBegin(w.db, prefix.cstring)
+           else:               synonymKeysBegin(w.db)
+  let e  = synonymKeysEnd(w.db)
+  while it != e:
+    result.add $getTerm(it)
+    inc(it)
+
+proc getSynonyms*(w: SearchWorker, term: string): seq[string] =
+  ## Возвращает список синонимов для заданного терма.
+  result = @[]
+  var it = synonymsBegin(w.db, term.cstring)
+  let e  = synonymsEnd(w.db, term.cstring)
+  while it != e:
+    result.add $getTerm(it)
+    inc(it)
+
+proc getDocumentUniqueTermCount*(w: SearchWorker, docId: uint64): uint64 =
+  ## Число уникальных термов в документе.
+  getUniqueTerms(w.db, XapianDocId(docId)).uint64
+
+proc getDocumentLength*(w: SearchWorker, docId: uint64): uint64 =
+  ## Суммарная длина документа (wdf всех термов).
+  getDocLength(w.db, XapianDocId(docId)).uint64
 
 # =============================================================================
 # Реэкспорт часто нужных функций libXapian

@@ -1,0 +1,6 @@
+Установка Xapian на Fedora:
+
+sudo dnf install xapian-core-devel xapian-bindings
+
+Компиляция Nim-проекта:
+nim cpp -d:release --passL:"-lxapian" main.nim
