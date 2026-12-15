@@ -18,7 +18,7 @@
 #  11. Экспорт отчёта
 #  12. Очистка и удаление документов
 
-import std/[strformat, os, strutils, sequtils, options]
+import strformat, os, strutils, sequtils, options
 import docsWorker
 
 # =============================================================================
@@ -72,8 +72,8 @@ proc createDemoFiles() =
     ("tutorial.md",
      "## Быстрый старт\n\n" &
      "Создайте индекс:\n```nim\nvar w = newIndexWorker(\"mydb\")\n```\n\n" &
-     "Добавьте документы:\n```nim\ndiscard w.indexDocument(\"doc:1\", \"Привет мир\")\n```\n\n" &
-     "Выполните поиск:\n```nim\nlet (res, stats) = w.search(\"привет\")\n```"),
+     "Добавьте документы:\n```nim\ndiscard indexDocument(w, \"doc:1\", \"Привет мир\")\n```\n\n" &
+     "Выполните поиск:\n```nim\nlet (res, stats) = search(w, \"привет\")\n```"),
 
     ("api_reference.nim",
      "# docsWorker API\n\n" &
@@ -110,7 +110,7 @@ proc createDemoFiles() =
     writeFile(DEMO_DIR / name, content)
     ok name
 
-  info &"Создано {files.len} файлов в {DEMO_DIR}"
+  info &"Создано {len(files)} файлов в {DEMO_DIR}"
 
 # =============================================================================
 # ШАГ 1: ИНДЕКСАЦИЯ ДИРЕКТОРИИ
@@ -122,8 +122,8 @@ proc step1_indexDirectory(w: IndexWorker) =
 
   let count = indexDirectoryProgress(w, SCAN_DIR, recursive = true,
     proc(done, total: int, path: string) {.closure.} =
-      stdout.write &"\r  Индексирование: {done}/{total}  {splitFile(path).name:<30}"
-      stdout.flushFile())
+      write(stdout, &"\r  Индексирование: {done}/{total}  {splitFile(path).name:<30}")
+      flushFile(stdout))
   echo ""
   ok &"Проиндексировано файлов: {count}"
 
@@ -152,9 +152,9 @@ proc step2_indexStrings(w: IndexWorker) =
      "Инвертированный индекс — структура данных, используемая для полнотекстового поиска. " &
      "Для каждого терма хранит список документов (postings list)."),
   ]
-  w.indexStrings(docs)
-  ok &"Добавлено вручную: {docs.len} документов"
-  ok &"Итого в индексе: {w.getDocCount()} документов"
+  indexStrings(w, docs)
+  ok &"Добавлено вручную: {len(docs)} документов"
+  ok &"Итого в индексе: {getDocCount(w)} документов"
 
 # =============================================================================
 # ШАГ 3: СТАТИСТИКА ИНДЕКСА
@@ -166,7 +166,7 @@ proc step3_indexStats(w: IndexWorker) =
   ok &"Документов:          {docs}"
   ok &"Уникальных термов:   {terms}"
   ok &"Средняя длина doc:   {avgLen:.1f} слов"
-  ok &"Последний docId:     {w.getLastDocId()}"
+  ok &"Последний docId:     {getLastDocId(w)}"
   ok &"Версия Xapian:       {xapianVersion()}"
 
 # =============================================================================
@@ -178,22 +178,22 @@ proc step4_searchModes(w: IndexWorker) =
 
   # 4a. Простой поиск
   info "smExact: «поиск библиотека»"
-  let (r1, s1) = w.search("поиск библиотека", smExact, limit = 5)
+  let (r1, s1) = search(w, "поиск библиотека", smExact, limit = 5)
   displayResults(r1, s1, @["поиск", "библиотека"])
 
   # 4b. Фразовый поиск
   info "smPhrase: «открытым исходным кодом»"
-  let (r2, s2) = w.search("открытым исходным кодом", smPhrase, limit = 5)
+  let (r2, s2) = search(w, "открытым исходным кодом", smPhrase, limit = 5)
   displayResults(r2, s2)
 
   # 4c. Булев поиск
   info "smBoolean: «nim AND компилируемый»"
-  let (r3, s3) = w.search("nim AND компилируемый", smBoolean, limit = 5)
+  let (r3, s3) = search(w, "nim AND компилируемый", smBoolean, limit = 5)
   displayResults(r3, s3)
 
   # 4d. Fuzzy / wildcard
   info "smFuzzy: «индекс*»"
-  let (r4, s4) = w.search("индекс", smFuzzy, limit = 5)
+  let (r4, s4) = search(w, "индекс", smFuzzy, limit = 5)
   displayResults(r4, s4)
 
 # =============================================================================
@@ -205,24 +205,24 @@ proc step5_metaSearch(w: IndexWorker) =
 
   # Открываем SearchWorker для демонстрации
   let sw = newSearchWorker(INDEX_PATH)
-  defer: sw.close()
+  defer: close(sw)
 
   # По расширению
   info "Все файлы .md"
-  let (rExt, sExt) = sw.searchByExtension(".md", limit = 10)
+  let (rExt, sExt) = searchByExtension(sw, ".md", limit = 10)
   for r in rExt:
     ok &"{r.path} ({r.percent}%)"
   info &"Всего .md: {sExt.totalEstimated}"
 
   # По полю через QueryParser
   info "Поиск по полю title: «readme»"
-  let (rF, _) = sw.searchByField("title", "readme", limit = 5)
+  let (rF, _) = searchByField(sw, "title", "readme", limit = 5)
   for r in rF:
     ok &"{r.path}"
 
   # Комбинированный: текст + расширение
   info "Комбинированный: «xapian» в файлах .nim"
-  let (rC, sC) = sw.searchCombined("xapian", ext = ".nim", limit = 5)
+  let (rC, sC) = searchCombined(sw, "xapian", ext = ".nim", limit = 5)
   displayResults(rC, sC)
 
 # =============================================================================
@@ -232,18 +232,19 @@ proc step5_metaSearch(w: IndexWorker) =
 proc step6_sortAndPage(w: IndexWorker) =
   section "Сортировка и пагинация"
   let sw = newSearchWorker(INDEX_PATH)
-  defer: sw.close()
+  defer: close(sw)
 
   # Сортировка по дате (новые первыми)
   info "По дате (новые первыми)"
-  let (rDate, _) = sw.search("поиск", smExact, sortMode = smDateDesc, limit = 20)
-  for r in rDate[0 ..< min(3, rDate.len)]:
+  let (rDate, _) = search(sw, "поиск", smExact, sortMode = smDateDesc, limit = 20)
+  for r in rDate[0 ..< min(3, len(rDate))]:
     ok &"{r.modified}  {r.path}"
 
   # Пагинация: страница 1 (3 записи на страницу)
   info "Пагинация: страница 1 (3 на страницу)"
-  let (allRes, _) = sw.search("xapian", smFuzzy, limit = 20)
-  let page1 = paginateResults(allRes, page = 1, perPage = 3)
+  let
+    (allRes, _) = search(sw, "xapian", smFuzzy, limit = 20)
+    page1 = paginateResults(allRes, page = 1, perPage = 3)
   for r in page1:
     ok &"[{r.rank+1}] {r.path}"
 
@@ -254,8 +255,8 @@ proc step6_sortAndPage(w: IndexWorker) =
 proc step7_outputFormats(w: IndexWorker) =
   section "Форматы вывода"
   let sw = newSearchWorker(INDEX_PATH)
-  defer: sw.close()
-  let (res, _) = sw.search("поиск", smExact, limit = 3)
+  defer: close(sw)
+  let (res, _) = search(sw, "поиск", smExact, limit = 3)
 
   info "--- TABLE ---"
   echo formatResults(res, ofTable)
@@ -264,8 +265,10 @@ proc step7_outputFormats(w: IndexWorker) =
   echo formatResults(res, ofMarkdown)
 
   info "--- CSV (первые 2 строки) ---"
-  let csv = formatResults(res, ofCsv)
-  for line in csv.splitLines[0..min(2, csv.splitLines.high)]:
+  let
+    csv      = formatResults(res, ofCsv)
+    csvLines = splitLines(csv)
+  for line in csvLines[0 .. min(2, high(csvLines))]:
     echo "  " & line
 
 # =============================================================================
@@ -275,14 +278,15 @@ proc step7_outputFormats(w: IndexWorker) =
 proc step8_queryExpansion(w: IndexWorker) =
   section "Расширение запроса (ESet / псевдорелевантная обратная связь)"
   let sw = newSearchWorker(INDEX_PATH)
-  defer: sw.close()
-  let (res, _) = sw.search("поиск", smExact, limit = 3)
-  if res.len == 0:
+  defer: close(sw)
+  let (res, _) = search(sw, "поиск", smExact, limit = 3)
+  if len(res) == 0:
     warn "Нет результатов для расширения"
     return
-  let docIds = res.mapIt(it.docId)
-  let baseQ   = sw.parseQueryString("поиск", smExact)
-  let expanded = sw.expandQuery(baseQ, docIds, maxTerms = 8)
+  let
+    docIds = mapIt(res, it.docId)
+    baseQ   = parseQueryString(sw, "поиск", smExact)
+    expanded = expandQuery(sw, baseQ, docIds, maxTerms = 8)
   info "Предложенные термы для расширения запроса:"
   for t in expanded:
     ok t
@@ -294,8 +298,8 @@ proc step8_queryExpansion(w: IndexWorker) =
 proc step9_export(w: IndexWorker) =
   section "Экспорт отчёта"
   let sw = newSearchWorker(INDEX_PATH)
-  defer: sw.close()
-  let (res, stats) = sw.search("библиотека поиск", smExact, limit = 10)
+  defer: close(sw)
+  let (res, stats) = search(sw, "библиотека поиск", smExact, limit = 10)
   saveReport(res, stats, REPORT_FILE)
   ok &"Отчёт сохранён: {REPORT_FILE}"
   exportResults(res, "results.csv", ofCsv)
@@ -315,29 +319,30 @@ proc step10_delete(w: IndexWorker) =
   let sw       = newSearchWorker(INDEX_PATH)
   var realPath = ""
   # notes.txt создан в DEMO_DIR, но проиндексирован через SCAN_DIR
-  let (allDocs, _) = sw.search("notes", smFuzzy, limit = 500)
+  let (allDocs, _) = search(sw, "notes", smFuzzy, limit = 500)
   for r in allDocs:
-    if r.path.endsWith("notes.txt"):
+    if endsWith(r.path, "notes.txt"):
       realPath = r.path
       break
   # Если поиск не нашёл — перебираем все документы через getDocument
-  if realPath.len == 0:
-    for docId in 1u64 .. sw.getDocCount():
-      let opt = sw.getDocument(docId)
-      if opt.isSome():
-        let r = opt.get()
-        if r.path.endsWith("notes.txt"):
+  if len(realPath) == 0:
+    for docId in 1u64 .. getDocCount(sw):
+      let opt = getDocument(sw, docId)
+      if isSome(opt):
+        let r = get(opt)
+        if endsWith(r.path, "notes.txt"):
           realPath = r.path
           break
-  sw.close()
+  close(sw)
 
-  if realPath.len == 0:
+  if len(realPath) == 0:
     warn "notes.txt не найден в индексе"
     return
 
-  let before  = w.getDocCountFresh()
-  let existed = w.deleteDocument(realPath)
-  let after   = w.getDocCountFresh()
+  let
+    before  = getDocCountFresh(w)
+    existed = deleteDocument(w, realPath)
+    after   = getDocCountFresh(w)
   ok &"Документов до: {before}, после: {after}"
   if existed:
     info &"Удалён: {realPath}"
@@ -353,7 +358,7 @@ proc step11_stemmer(w: IndexWorker) =
   let words = ["поиск", "поисковый", "поисковые", "библиотека", "библиотеки",
                "индексирование", "индекс"]
   for word in words:
-    let stemmed = w.stemWord(word)
+    let stemmed = stemWord(w, word)
     ok &"{word:<20} → {stemmed}"
   info &"Доступные языки: {getStemLanguages()}"
 
@@ -378,12 +383,12 @@ proc main() =
   # Открываем / создаём индекс
   section "Открытие индекса"
   let w = newIndexWorker(INDEX_PATH, opts)
-  defer: w.close()
+  defer: close(w)
   ok &"База: {INDEX_PATH}"
 
   # Очищаем индекс перед каждым запуском демо — иначе документы
   # от предыдущих запусков накапливаются и счётчик растёт бесконечно.
-  w.clearIndex()
+  clearIndex(w)
 
   # Индексация
   step1_indexDirectory(w)

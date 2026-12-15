@@ -7,10 +7,10 @@ var w = newIndexWorker("mydb")
 
 Добавьте документы:
 ```nim
-discard w.indexDocument("doc:1", "Привет мир")
+discard indexDocument(w, "doc:1", "Привет мир")
 ```
 
 Выполните поиск:
 ```nim
-let (res, stats) = w.search("привет")
+let (res, stats) = search(w, "привет")
 ```
