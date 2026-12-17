@@ -21,8 +21,13 @@
 #   path: ищет по точному пути (для путей до 240 байт, проиндексированных
 #   этой версией); для префикса пути используйте searchByPath().
 
+
+
 import strutils except splitWhitespace, toLower
-import os, tables, sequtils, times, json, algorithm, terminal, options, strformat, sets, unicode, libXapian
+import os, tables, sequtils, times, json, algorithm, terminal, options, strformat, sets, unicode
+import libXapian
+
+
 
 # =============================================================================
 # ПЕРЕВОД ИСКЛЮЧЕНИЙ Xapian → Nim

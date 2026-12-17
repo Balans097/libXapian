@@ -194,7 +194,6 @@ const
 # КОНСТАНТЫ — порядок docid, snippet, ESet, TermGenerator
 # =============================================================================
 const
-  # ВНИМАНИЕ: в прежней версии значения были перепутаны.
   DOCID_ORDER_DESCENDING* = 0
   DOCID_ORDER_ASCENDING*  = 1
   DOCID_ORDER_DONT_CARE*  = 2
