@@ -1,142 +1,142 @@
-# docsWorker.nim — полный справочник
+# docsWorker.nim — Complete Reference
 
-> Высокоуровневый API индексации и полнотекстового поиска поверх `libXapian.nim` (Xapian 2.x).
-> Описание составлено по исходному тексту модуля (≈ 2130 строк) и охватывает все экспортируемые
-> символы (`*`), а также внутренние процедуры, без понимания которых поведение API не объяснить.
-> Все примеры оформлены по принятым правилам: префиксные вызовы (`len(A)`, `close(w)`), точка — только
-> для полей, `echo "текст"` без скобок, группы объявлений — блоком, импорты — одной строкой.
-
----
-
-## Оглавление
-
-1. Назначение и архитектура
-2. Установка и компиляция
-3. Быстрый старт
-4. Модель данных индекса (слоты, префиксы, хэш, хранимые данные)
-5. Типы и параметры (`IndexOptions`, `SearchResult`, режимы и схемы)
-6. Обработка ошибок
-7. Жизненный цикл воркеров, видимость данных, многопроцессность
-8. Файловый слой: сканирование, фильтры, декодирование, извлечение текста
-9. Индексация и обслуживание индекса
-10. Построение запросов и синтаксис
-11. Выполнение поиска
-12. Специализированные поиски (поля, путь, дата, размер, комбинированный)
-13. Доступ к документам, термам, подсказки, расширение запроса
-14. Геопространственный поиск
-15. Снипеты, подсветка, усечение строк
-16. Форматирование и экспорт результатов
-17. Агрегация, сортировка и пагинация на стороне клиента
-18. Утилиты и информация о базе
-19. Рецепты
-20. Сводная таблица граничных случаев
-21. Наблюдения о коде (для сопровождающего)
-22. Алфавитный указатель API
+> A high-level indexing and full-text search API on top of `libXapian.nim` (Xapian 2.x).
+> This description was compiled from the module's source code (≈ 2130 lines) and covers all exported
+> symbols (`*`), as well as the internal procedures without which the behavior of the API cannot be explained.
+> All examples follow the adopted rules: prefix calls (`len(A)`, `close(w)`), the dot only
+> for fields, `echo "text"` without parentheses, declaration groups as a block, imports on a single line.
 
 ---
 
-## 1. Назначение и архитектура
+## Table of Contents
 
-`docsWorker.nim` скрывает низкоуровневый FFI-слой `libXapian.nim` за двумя объектами:
+1. Purpose and architecture
+2. Installation and compilation
+3. Quick start
+4. Index data model (slots, prefixes, hash, stored data)
+5. Types and parameters (`IndexOptions`, `SearchResult`, modes and schemes)
+6. Error handling
+7. Worker lifecycle, data visibility, multiprocessing
+8. File layer: scanning, filters, decoding, text extraction
+9. Indexing and index maintenance
+10. Query construction and syntax
+11. Running a search
+12. Specialized searches (fields, path, date, size, combined)
+13. Access to documents, terms, suggestions, query expansion
+14. Geospatial search
+15. Snippets, highlighting, string truncation
+16. Formatting and exporting results
+17. Client-side aggregation, sorting and pagination
+18. Utilities and database information
+19. Recipes
+20. Summary table of edge cases
+21. Observations on the code (for the maintainer)
+22. Alphabetical API index
 
-| Объект         | Роль                                   | Доступ к базе                     |
+---
+
+## 1. Purpose and Architecture
+
+`docsWorker.nim` hides the low-level FFI layer `libXapian.nim` behind two objects:
+
+| Object         | Role                                   | Database access                   |
 |----------------|----------------------------------------|-----------------------------------|
-| `IndexWorker`  | индексация, удаление, обслуживание; плюс поиск по закоммиченным данным | `WritableDatabase` (один писатель на базу) |
-| `SearchWorker` | только поиск и чтение документов       | `Database` (читателей может быть много) |
+| `IndexWorker`  | indexing, deletion, maintenance; plus searching committed data | `WritableDatabase` (one writer per database) |
+| `SearchWorker` | searching and reading documents only   | `Database` (there can be many readers) |
 
-### 1.1. Слои
+### 1.1. Layers
 
 ```
 ┌───────────────────────────────────────────────────────────────┐
-│ Ваш код                                                       │
+│ Your code                                                     │
 ├───────────────────────────────────────────────────────────────┤
 │ docsWorker.nim                                                │
-│   файлы ─► декодирование ─► извлечение текста ─► DocMeta      │
-│   DocMeta ─► buildDocument ─► replaceDocument (по H-терму)    │
-│   строка запроса ─► buildXapianQuery (режим) ─► Enquire       │
+│   files ─► decoding ─► text extraction ─► DocMeta             │
+│   DocMeta ─► buildDocument ─► replaceDocument (by H term)     │
+│   query string ─► buildXapianQuery (mode) ─► Enquire          │
 │   MSet ─► collectResults ─► SearchResult/SearchStats          │
-│   результаты ─► снипеты / форматирование / экспорт            │
+│   results ─► snippets / formatting / export                   │
 ├───────────────────────────────────────────────────────────────┤
-│ libXapian.nim  (импортированные C++-типы Xapian::*)           │
+│ libXapian.nim  (imported C++ types Xapian::*)                 │
 ├───────────────────────────────────────────────────────────────┤
 │ libxapian (C++17, Xapian >= 2.0)                              │
 └───────────────────────────────────────────────────────────────┘
 ```
 
-### 1.2. Конвейер индексации одного файла (`indexFile`)
+### 1.2. Single-file indexing pipeline (`indexFile`)
 
-1. `shouldSkip` — отсев по имени (скрытый файл) и размеру (`minFileSize`/`maxFileSize`).
-2. `fileExists` — файл должен существовать.
-3. `getFileDocMeta` — путь, расширение, заголовок (имя файла без расширения), хэш пути, mtime, размер.
-4. `extractText` → `decodeText` (BOM, UTF-16, windows-1251) → для `.html/.htm/.xml/.xhtml` — `stripMarkup`, для `.json` — сбор строк.
-5. Содержимое короче 2 байт — файл отвергается.
-6. `buildDocument` — значения (слоты), булевы термы, текстовые термы (`TermGenerator`), сохранение текста.
-7. `replaceDocument(H + pathHash)` — вставка или замена документа с тем же хэшем пути.
-8. Фиксация (`commit`) выполняется **не** в `indexFile`, а на уровне вызывающей функции (`indexDirectory` и др.) или вами через `commitIndex`.
+1. `shouldSkip` — filtering out by name (hidden file) and size (`minFileSize`/`maxFileSize`).
+2. `fileExists` — the file must exist.
+3. `getFileDocMeta` — path, extension, title (file name without extension), path hash, mtime, size.
+4. `extractText` → `decodeText` (BOM, UTF-16, windows-1251) → for `.html/.htm/.xml/.xhtml` — `stripMarkup`, for `.json` — collecting strings.
+5. Content shorter than 2 bytes — the file is rejected.
+6. `buildDocument` — values (slots), boolean terms, text terms (`TermGenerator`), storing the text.
+7. `replaceDocument(H + pathHash)` — inserting or replacing the document with the same path hash.
+8. The commit (`commit`) is **not** performed in `indexFile`, but at the level of the calling function (`indexDirectory` etc.) or by you via `commitIndex`.
 
-### 1.3. Конвейер поиска
+### 1.3. Search pipeline
 
-1. Режим (`SearchMode`) определяет, как строка превращается в `XapianQuery`.
-2. `Enquire` получает запрос, схему весов и порядок сортировки.
-3. `getMSet(first, maxItems, checkAtLeast)` выдаёт окно результатов.
-4. `collectResults` читает слоты и данные документа, строит снипет, при необходимости — совпавшие термы.
-5. Возвращается пара `(seq[SearchResult], SearchStats)`.
+1. The mode (`SearchMode`) determines how the string is turned into a `XapianQuery`.
+2. `Enquire` receives the query, the weighting scheme and the sort order.
+3. `getMSet(first, maxItems, checkAtLeast)` returns a window of results.
+4. `collectResults` reads the document's slots and data, builds a snippet and, if needed, the matched terms.
+5. A pair `(seq[SearchResult], SearchStats)` is returned.
 
 ---
 
-## 2. Установка и компиляция
+## 2. Installation and Compilation
 
-### 2.1. Требования
+### 2.1. Requirements
 
-* Nim (проверялось с 2.2.x), бэкенд **C++**: `nim cpp`.
-* Заголовки и библиотека Xapian **не ниже 2.0** (модуль содержит `static_assert(XAPIAN_AT_LEAST(2, 0, 0))`; на Fedora — пакет `xapian-core-devel`, название может отличаться в других дистрибутивах).
-* Компилятор C++17: флаги `-std=c++17` и `-lxapian` добавляются автоматически директивами `{.passC.}` / `{.passL.}` в `libXapian.nim`.
-* Файлы `libXapian.nim` и `docsWorker.nim` лежат рядом (либо в пути поиска модулей).
+* Nim (tested with 2.2.x), **C++** backend: `nim cpp`.
+* Xapian headers and library **version 2.0 or later** (the module contains `static_assert(XAPIAN_AT_LEAST(2, 0, 0))`; on Fedora — the `xapian-core-devel` package, the name may differ in other distributions).
+* A C++17 compiler: the `-std=c++17` and `-lxapian` flags are added automatically by the `{.passC.}` / `{.passL.}` directives in `libXapian.nim`.
+* The files `libXapian.nim` and `docsWorker.nim` are located side by side (or on the module search path).
 
-### 2.2. Команда сборки
+### 2.2. Build command
 
 ```bash
 nim cpp -d:release main.nim
 ```
 
-### 2.3. Что импортировать
+### 2.3. What to import
 
-`docsWorker` **не реэкспортирует** `libXapian`. Для работы только через высокоуровневые функции достаточно:
+`docsWorker` **does not re-export** `libXapian`. To work only through the high-level functions, this is enough:
 
 ```nim
 import docsWorker
 ```
 
-Если вам нужны типы Xapian (`XapianQuery`, `XapianDocId`, `XapianSlot`, `XapianDocument`, `XapianLatLongDistanceKeyMaker`) — например, для `searchQuery`, `parseQueryString`, `andQuery`, `addGeoValue` — подключайте обе библиотеки:
+If you need Xapian types (`XapianQuery`, `XapianDocId`, `XapianSlot`, `XapianDocument`, `XapianLatLongDistanceKeyMaker`) — for example, for `searchQuery`, `parseQueryString`, `andQuery`, `addGeoValue` — import both libraries:
 
 ```nim
 import libXapian, docsWorker
 ```
 
-> Часть имён (`close`, `getDocument`, `deleteDocument`, `search`, `truncate`, `getMetadata`, `stemWord`) перегружена и в `libXapian`, и в `docsWorker`; Nim различает их по типам аргументов. Конфликтов не будет, пока типы аргументов различимы.
+> Some names (`close`, `getDocument`, `deleteDocument`, `search`, `truncate`, `getMetadata`, `stemWord`) are overloaded both in `libXapian` and in `docsWorker`; Nim distinguishes them by argument types. There will be no conflicts as long as the argument types are distinguishable.
 
 ---
 
-## 3. Быстрый старт
+## 3. Quick Start
 
-### 3.1. Индексация каталога и поиск
+### 3.1. Indexing a directory and searching
 
 ```nim
 import docsWorker
 
 const
-  IndexDir = "/var/lib/myindex"      # каталог базы Xapian
-  DocsDir  = "/home/maria/docs"      # что индексируем
+  IndexDir = "/var/lib/myindex"      # Xapian database directory
+  DocsDir  = "/home/maria/docs"      # what we index
 
-# Создаём (или открываем) базу для записи.
+# Create (or open) the database for writing.
 let idx = newIndexWorker(IndexDir)
-defer: close(idx)                    # close делает commit и закрывает базу
+defer: close(idx)                    # close commits and closes the database
 
-# Индексируем все подходящие файлы рекурсивно; в конце функция делает commit.
+# Index all suitable files recursively; the function commits at the end.
 let indexed = indexDirectory(idx, DocsDir)
-echo "Проиндексировано файлов: " & $indexed
+echo "Files indexed: " & $indexed
 
-# Открываем базу на чтение и ищем.
+# Open the database for reading and search.
 let sw = newSearchWorker(IndexDir)
 defer: close(sw)
 
@@ -144,9 +144,9 @@ let (results, stats) = search(sw, "охрана труда на стройпло
 displayResults(results, stats)
 ```
 
-Замечание об `defer` на уровне модуля: он выполняется при завершении программы, в обратном порядке регистрации. Для долгоживущих процессов закрывайте воркеры явно.
+A note on module-level `defer`: it runs when the program terminates, in reverse order of registration. For long-running processes, close the workers explicitly.
 
-### 3.2. База в памяти (тесты)
+### 3.2. In-memory database (tests)
 
 ```nim
 import docsWorker
@@ -155,88 +155,88 @@ let mem = newInMemoryWorker()
 indexDocument(mem, "note://1", "Кошки и собаки — домашние животные", title = "Животные")
 indexDocument(mem, "note://2", "Стройплощадка: правила охраны труда", title = "ОТ")
 
-# Для in-memory базы поиск по IndexWorker читает ту же базу (commit не нужен).
+# For an in-memory database, search via IndexWorker reads the same database (no commit needed).
 let (res, _) = search(mem, "собаки")
 for r in res:
   echo r.path & "  " & $r.percent & "%"
-# → note://1  (процент зависит от корпуса)
+# → note://1  (the percentage depends on the corpus)
 ```
 
-### 3.3. Поиск с фильтром по расширению и датам
+### 3.3. Search filtered by extension and dates
 
 ```nim
 let (res, stats) = searchCombined(sw, "протокол совещания",
-                                  ext = "txt",           # допустимо также ".TXT" и "txt"; см. раздел 12.4
+                                  ext = "txt",           # ".TXT" and "txt" are also accepted; see section 12.4
                                   dateAfter = "2026-01",
                                   dateBefore = "2026-12-31")
 ```
 
 ---
 
-## 4. Модель данных индекса
+## 4. Index Data Model
 
-Каждому проиндексированному объекту (файлу или произвольной паре «uri + текст») соответствует один документ Xapian со следующими частями.
+Each indexed object (a file or an arbitrary “uri + text” pair) corresponds to one Xapian document with the following parts.
 
-### 4.1. Слоты значений (values)
+### 4.1. Value slots
 
-| Константа     | № | Содержимое                                    | Формат                                      | Используется для                          |
+| Constant      | # | Contents                                      | Format                                      | Used for                                  |
 |---------------|---|-----------------------------------------------|---------------------------------------------|-------------------------------------------|
-| `SLOT_PATH`   | 0 | путь или URI                                  | строка как есть                             | сортировка `smAlpha*`, `searchByPath`, `getIndexedPaths`, чтение результата |
-| `SLOT_MTIME`  | 1 | время изменения                               | `yyyyMMddHHmmss`, **локальное время**       | сортировка по дате, диапазоны дат, инкрементальная проверка |
-| `SLOT_SIZE`   | 2 | размер                                        | `sortableSerialise(double)` (бинарная строка) | сортировка по размеру, диапазоны размеров |
-| `SLOT_TITLE`  | 3 | заголовок                                     | строка                                      | вывод                                     |
-| `SLOT_LANG`   | 4 | метка языка                                   | строка (по умолчанию — `stemLang` воркера)  | вывод                                     |
-| `SLOT_TYPE`   | 5 | расширение в нижнем регистре, с точкой        | строка (`.txt`)                             | вывод                                     |
-| `SLOT_GEO`    | 6 | координаты точки                              | сериализованный `LatLongCoords` (бинарный)  | `searchByGeo`                             |
+| `SLOT_PATH`   | 0 | path or URI                                   | string as is                                | `smAlpha*` sorting, `searchByPath`, `getIndexedPaths`, reading a result |
+| `SLOT_MTIME`  | 1 | modification time                             | `yyyyMMddHHmmss`, **local time**            | sorting by date, date ranges, incremental check |
+| `SLOT_SIZE`   | 2 | size                                          | `sortableSerialise(double)` (binary string) | sorting by size, size ranges              |
+| `SLOT_TITLE`  | 3 | title                                         | string                                      | output                                    |
+| `SLOT_LANG`   | 4 | language label                                | string (by default — the worker's `stemLang`) | output                                  |
+| `SLOT_TYPE`   | 5 | lowercase extension, with the dot             | string (`.txt`)                             | output                                    |
+| `SLOT_GEO`    | 6 | point coordinates                             | serialized `LatLongCoords` (binary)         | `searchByGeo`                             |
 
-Особенности:
+Specifics:
 
-* **Размер** для файлов — размер на диске (`getFileInfo(...).size`); для `indexDocument` — длина `content` в байтах. Для одного и того же пути значения из этих двух источников различаются, если на диске лежит иная версия.
-* **Время** для `indexFile` — mtime файла; для `indexDocument` — момент вызова (`now()`).
-* Xapian не хранит пустые значения: если, например, у документа пустое расширение (путь `README`), слот `SLOT_TYPE` отсутствует. Для `getIndexedPaths` это означает, что документ с пустым путём в список **не попадёт**.
-* В заголовке модуля в комментарии слот `SLOT_GEO` не перечислен, но константа определена (`6`).
-* Значения сравниваются Xapian побайтово: сортировка по `SLOT_PATH` идёт в порядке байтов UTF-8, а не по языковому алфавиту (прописные перед строчными, кириллица после латиницы).
+* **Size** for files is the size on disk (`getFileInfo(...).size`); for `indexDocument` it is the length of `content` in bytes. For the same path, the values from these two sources differ if a different version is on disk.
+* **Time** for `indexFile` is the file's mtime; for `indexDocument` it is the moment of the call (`now()`).
+* Xapian does not store empty values: if, for example, a document has an empty extension (path `README`), the `SLOT_TYPE` slot is absent. For `getIndexedPaths` this means that a document with an empty path **will not get** into the list.
+* The comment in the module header does not list the `SLOT_GEO` slot, but the constant is defined (`6`).
+* Xapian compares values byte by byte: sorting by `SLOT_PATH` follows the order of UTF-8 bytes, not a language's alphabet (uppercase before lowercase, Cyrillic after Latin).
 
-### 4.2. Префиксы термов
+### 4.2. Term prefixes
 
-| Константа       | Префикс | Что хранит                         | Индексируется? | Запрос                    |
+| Constant        | Prefix  | What it stores                     | Indexed?       | Query                     |
 |-----------------|---------|------------------------------------|----------------|---------------------------|
-| `PREFIX_PATH`   | `P`     | путь целиком (булев терм)          | да, если `1 + длина пути ≤ 240` байт | `path:`  |
-| `PREFIX_EXT`    | `E`     | расширение с точкой (`E.txt`)      | да             | `ext:`, `type:`           |
-| `PREFIX_LANG`   | `L`     | метка языка                        | да             | `lang:`                   |
-| `PREFIX_TYPE`   | `T`     | —                                  | **нет** (резерв) | `type:` — синоним `ext:` |
-| `PREFIX_HASH`   | `H`     | `pathHash(path)`, 16 hex-символов  | да (уникальный ключ документа) | служебный |
-| `PREFIX_TITLE`  | `S`     | слова заголовка (по Omega: Subject) | да             | `title:`                  |
+| `PREFIX_PATH`   | `P`     | the whole path (boolean term)      | yes, if `1 + path length ≤ 240` bytes | `path:`  |
+| `PREFIX_EXT`    | `E`     | extension with the dot (`E.txt`)   | yes            | `ext:`, `type:`           |
+| `PREFIX_LANG`   | `L`     | language label                     | yes            | `lang:`                   |
+| `PREFIX_TYPE`   | `T`     | —                                  | **no** (reserved) | `type:` is a synonym of `ext:` |
+| `PREFIX_HASH`   | `H`     | `pathHash(path)`, 16 hex characters | yes (unique document key) | internal      |
+| `PREFIX_TITLE`  | `S`     | title words (per Omega: Subject)   | yes            | `title:`                  |
 
-Слова без префикса — **основы слов** (результат стемминга `STEM_ALL`, без префикса `Z`), в нижнем регистре.
+Words without a prefix are **word stems** (the result of `STEM_ALL` stemming, without the `Z` prefix), in lowercase.
 
-Пример термов документа, добавленного вызовом
+Example of the terms of a document added by the call
 `indexDocument(w, "/a/b.txt", "Кошки и собаки", title = "Заметка")`:
 
 ```
-H<16 hex символов>     — уникальный ключ
-E.txt                  — расширение
-Lrussian               — язык
-P/a/b.txt              — путь
-Sзаметк                — заголовок с префиксом S
-заметк                 — заголовок без префикса
-кошк, и, собак         — слова содержимого (основы; стоп-слова не удаляются)
+H<16 hex characters>   — unique key
+E.txt                  — extension
+Lrussian               — language
+P/a/b.txt              — path
+Sзаметк                — title with the S prefix
+заметк                 — title without a prefix
+кошк, и, собак         — content words (stems; stop words are not removed)
 ```
 
-(Конкретный вид основ определяет стеммер Snowball для выбранного языка.)
+(The exact form of the stems is determined by the Snowball stemmer for the chosen language.)
 
-### 4.3. Идентичность документа: `hash64` и `pathHash`
+### 4.3. Document identity: `hash64` and `pathHash`
 
 ```nim
-proc hash64*(text: string): uint64      # FNV-1a, 64 бита, по байтам строки
-proc pathHash*(path: string): string    # 16 символов hex (верхний регистр)
+proc hash64*(text: string): uint64      # FNV-1a, 64 bits, over the bytes of the string
+proc pathHash*(path: string): string    # 16 hex characters (uppercase)
 ```
 
-* Документ однозначно определяется термом `"H" & pathHash(path)`. Именно по нему работают `replaceDocument`, `deleteDocument`, `findDocIdByPath`, `getDocumentByPath`.
-* Хэш стабилен между запусками, платформами и версиями Nim (в отличие от `hash()` из `std/hashes`).
-* Вероятность коллизии при миллионе документов — порядка 3·10⁻⁸ (см. комментарий в исходнике).
+* A document is uniquely identified by the term `"H" & pathHash(path)`. This is exactly what `replaceDocument`, `deleteDocument`, `findDocIdByPath`, `getDocumentByPath` work with.
+* The hash is stable across runs, platforms and Nim versions (unlike `hash()` from `std/hashes`).
+* The collision probability with a million documents is on the order of 3·10⁻⁸ (see the comment in the source).
 
-Примеры значений:
+Example values:
 
 | `path`                    | `pathHash(path)`   |
 |---------------------------|--------------------|
@@ -244,120 +244,120 @@ proc pathHash*(path: string): string    # 16 символов hex (верхни�
 | `a.txt`                   | `7ED582B5571BBD5A` |
 | `./a.txt`                 | `82CDA0E669DE44C7` |
 | `/data/отчёт.md`          | `6D398A157BBAEA76` |
-| `` (пустая строка)        | `CBF29CE484222325` |
+| `` (empty string)         | `CBF29CE484222325` |
 
-**Следствие — путь не нормализуется.** `a.txt`, `./a.txt` и `/home/maria/docs/a.txt` — три разных документа, даже если файл один. Практическое правило: всегда передавайте в индексацию **абсолютные** пути (`absolutePath(...)` / `expandFilename(...)`) и одинаково записанные корни каталогов. Различие регистра в путях также даёт разные документы.
+**Consequence — the path is not normalized.** `a.txt`, `./a.txt` and `/home/maria/docs/a.txt` are three different documents, even if the file is one and the same. Practical rule: always pass **absolute** paths to indexing (`absolutePath(...)` / `expandFilename(...)`) and directory roots written the same way. A difference in letter case in paths also yields different documents.
 
-### 4.4. Хранимые данные документа
+### 4.4. Stored document data
 
-`setData` получает не более **65 535 байт** извлечённого (уже декодированного и очищенного от разметки) текста, обрезанных по границе UTF-8 символа (`cutAtRuneBoundary`). Именно этот текст:
+`setData` receives at most **65,535 bytes** of extracted (already decoded and stripped of markup) text, cut at a UTF-8 character boundary (`cutAtRuneBoundary`). It is this text that:
 
-* возвращают `getDocument`, `getDocumentByPath`, `getDocumentData` (в поле `snippet`);
-* используют ручной и нативный снипеты.
+* is returned by `getDocument`, `getDocumentByPath`, `getDocumentData` (in the `snippet` field);
+* is used by the manual and native snippets.
 
-Индекс строится по **полному** тексту, а не по сохранённому фрагменту. Поэтому слово из «хвоста» файла (за пределами 64 КиБ) документ найдёт, но снипет не сможет показать контекст — он начнётся с начала сохранённого текста.
+The index is built from the **full** text, not from the saved fragment. Therefore a word from the “tail” of a file (beyond 64 KiB) will find the document, but the snippet will not be able to show the context — it will start from the beginning of the saved text.
 
-### 4.5. Что и как индексируется
+### 4.5. What is indexed and how
 
-| Часть               | Вес (`wdf_inc`) | Префикс | Позиции                          |
-|---------------------|-----------------|---------|----------------------------------|
-| заголовок           | 10              | `S`     | да (если `indexPositions`)       |
-| заголовок           | 2               | —       | да                               |
-| содержимое          | 1               | —       | да                               |
+| Part                | Weight (`wdf_inc`) | Prefix | Positions                     |
+|---------------------|--------------------|--------|-------------------------------|
+| title               | 10                 | `S`    | yes (if `indexPositions`)     |
+| title               | 2                  | —      | yes                           |
+| content             | 1                  | —      | yes                           |
 
-* Между заголовком и содержимым делается разрыв позиций `increaseTermpos(100)`: фраза не может «перетечь» из заголовка в тело.
-* Если `indexPositions = false`, используется `indexTextWithoutPositions`: индекс меньше, но **не работают** `smPhrase`, `smNear`, фразы в кавычках в `smBoolean`, нативный снипет.
-* Заголовок для файлов — имя файла без расширения (`отчёт.2026.docx` → `отчёт.2026`), для `indexDocument` — параметр `title` или, если он пуст, имя из пути.
-* Стемминг: `STEM_ALL`. Индекс хранит основы **без** префикса `Z`; запросы тоже строятся по основам. Смена языка стеммера требует **полной переиндексации**.
+* A position gap `increaseTermpos(100)` is made between the title and the content: a phrase cannot “spill over” from the title into the body.
+* If `indexPositions = false`, `indexTextWithoutPositions` is used: the index is smaller, but `smPhrase`, `smNear`, quoted phrases in `smBoolean` and the native snippet **do not work**.
+* The title for files is the file name without the extension (`отчёт.2026.docx` → `отчёт.2026`), for `indexDocument` — the `title` parameter or, if it is empty, the name from the path.
+* Stemming: `STEM_ALL`. The index stores stems **without** the `Z` prefix; queries are also built from stems. Changing the stemmer language requires a **full reindex**.
 
-### 4.6. Лимиты
+### 4.6. Limits
 
-| Лимит                               | Значение          | Источник                                   |
+| Limit                               | Value             | Source                                     |
 |-------------------------------------|-------------------|--------------------------------------------|
-| длина терма в Xapian                | 245 байт          | Xapian                                     |
-| длина `P`-терма                     | ≤ 240 байт (с префиксом) | `MAX_TERM_BYTES`                    |
-| хранимый текст                      | 65 535 байт       | `buildDocument`                            |
-| длина `H`-терма                     | 17 байт           | `1 + HASH_HEX_LEN`                         |
-| ширина окна `smNear` (минимум)      | 10 позиций        | `NEAR_MIN_WINDOW`                          |
+| term length in Xapian               | 245 bytes         | Xapian                                     |
+| `P` term length                     | ≤ 240 bytes (with prefix) | `MAX_TERM_BYTES`                   |
+| stored text                         | 65,535 bytes      | `buildDocument`                            |
+| `H` term length                     | 17 bytes          | `1 + HASH_HEX_LEN`                         |
+| `smNear` window width (minimum)     | 10 positions      | `NEAR_MIN_WINDOW`                          |
 
-Путь длиннее 240 байт индексируется нормально (хранится в `SLOT_PATH`, идентифицируется по `H`), но **не находится** запросом `path:` — используйте `searchByPath` (раздел 12.2).
+A path longer than 240 bytes is indexed normally (stored in `SLOT_PATH`, identified by `H`), but **is not found** by a `path:` query — use `searchByPath` (section 12.2).
 
 ---
 
-## 5. Типы и параметры
+## 5. Types and Parameters
 
-### 5.1. `SearchMode` — режим интерпретации строки запроса
+### 5.1. `SearchMode` — how the query string is interpreted
 
-| Значение     | Как строится запрос                                                                 | Операторы/синтаксис | Требует позиций |
-|--------------|--------------------------------------------------------------------------------------|---------------------|-----------------|
-| `smExact`    | слова текста разбираются тем же `TermGenerator`, что и документы; соединяются `AND`   | нет (знаки препинания игнорируются) | нет |
-| `smPhrase`   | те же основы, `OP_PHRASE`, окно = число слов: слова **подряд, в заданном порядке**   | нет                 | **да** |
-| `smBoolean`  | `QueryParser` с флагами `BOOLEAN, BOOLEAN_ANY_CASE, LOVEHATE, PHRASE, WILDCARD`       | `AND OR NOT XOR NEAR ADJ`, `+ -`, `"фраза"`, `слово*`, поля `title: path: ext: type: lang:`, скобки | для фраз — да |
-| `smFuzzy`    | `QueryParser` с флагами `PARTIAL, WILDCARD, SPELLING_CORRECTION`                      | `слово*`; последнее слово — как префикс | нет |
-| `smNear`     | те же основы, `OP_NEAR`, окно `max(10, число слов + 5)`: слова **рядом, порядок неважен** | нет             | **да** |
+| Value        | How the query is built                                                               | Operators/syntax    | Requires positions |
+|--------------|--------------------------------------------------------------------------------------|---------------------|--------------------|
+| `smExact`    | the words of the text are parsed by the same `TermGenerator` as documents; joined with `AND` | none (punctuation is ignored) | no |
+| `smPhrase`   | the same stems, `OP_PHRASE`, window = number of words: words **consecutive, in the given order** | none     | **yes** |
+| `smBoolean`  | `QueryParser` with flags `BOOLEAN, BOOLEAN_ANY_CASE, LOVEHATE, PHRASE, WILDCARD`     | `AND OR NOT XOR NEAR ADJ`, `+ -`, `"phrase"`, `word*`, fields `title: path: ext: type: lang:`, parentheses | for phrases — yes |
+| `smFuzzy`    | `QueryParser` with flags `PARTIAL, WILDCARD, SPELLING_CORRECTION`                    | `word*`; the last word is treated as a prefix | no |
+| `smNear`     | the same stems, `OP_NEAR`, window `max(10, number of words + 5)`: words **close together, order irrelevant** | none | **yes** |
 
-Подробности и граничные случаи — раздел 10.
+Details and edge cases — section 10.
 
 ### 5.2. `SortMode`
 
-| Значение         | Реализация в `searchQuery`                                  | Порядок                                   |
+| Value            | Implementation in `searchQuery`                              | Order                                     |
 |------------------|--------------------------------------------------------------|-------------------------------------------|
-| `smRelevance`    | `setDocidOrder(DONT_CARE)`                                   | по убыванию веса                          |
-| `smDateAsc`      | `setSortByValueThenRelevance(SLOT_MTIME, false)`             | старые → новые, при равенстве — по весу   |
-| `smDateDesc`     | то же, `true`                                                | новые → старые                            |
-| `smSizeAsc`      | по `SLOT_SIZE`, `false`                                      | малые → большие                           |
-| `smSizeDesc`     | по `SLOT_SIZE`, `true`                                       | большие → малые                           |
-| `smAlphaAsc`     | `setSort(SLOT_PATH, false)`                                  | путь A → Я (порядок байтов)               |
-| `smAlphaDesc`    | `setSort(SLOT_PATH, true)`                                   | путь Я → A                                |
-| `smGeoProximity` | `setSortByKey(geoKeyMaker, false)`, если `geoKeyMaker != nil`; иначе — как `smRelevance` | по возрастанию расстояния |
+| `smRelevance`    | `setDocidOrder(DONT_CARE)`                                   | by descending weight                      |
+| `smDateAsc`      | `setSortByValueThenRelevance(SLOT_MTIME, false)`             | old → new, ties broken by weight          |
+| `smDateDesc`     | same, `true`                                                 | new → old                                 |
+| `smSizeAsc`      | by `SLOT_SIZE`, `false`                                      | small → large                             |
+| `smSizeDesc`     | by `SLOT_SIZE`, `true`                                       | large → small                             |
+| `smAlphaAsc`     | `setSort(SLOT_PATH, false)`                                  | path A → Z (byte order)                   |
+| `smAlphaDesc`    | `setSort(SLOT_PATH, true)`                                   | path Z → A                                |
+| `smGeoProximity` | `setSortByKey(geoKeyMaker, false)` if `geoKeyMaker != nil`; otherwise — like `smRelevance` | by increasing distance |
 
-Граничные случаи:
+Edge cases:
 
-* В `search(...)` (обе перегрузки) `geoKeyMaker` не передаётся, поэтому `smGeoProximity` там **молча** ведёт себя как `smRelevance`. Для сортировки по расстоянию используйте `searchByGeo`.
-* Документы, у которых слот сортировки пуст, считаются наименьшими.
-* `SortMode` в `search` влияет на порядок **во всей выборке** (Xapian сортирует до отбора окна); `sortResults` из раздела 17 переупорядочивает только уже полученное окно.
+* `search(...)` (both overloads) does not pass `geoKeyMaker`, so `smGeoProximity` there **silently** behaves like `smRelevance`. To sort by distance, use `searchByGeo`.
+* Documents whose sort slot is empty are considered the smallest.
+* `SortMode` in `search` affects the order **across the whole result set** (Xapian sorts before selecting the window); `sortResults` from section 17 reorders only the window already obtained.
 
 ### 5.3. `OutputFormat`
 
-`ofTable`, `ofJson`, `ofCsv`, `ofHtml`, `ofMarkdown`, `ofPlain` — см. раздел 16.
+`ofTable`, `ofJson`, `ofCsv`, `ofHtml`, `ofMarkdown`, `ofPlain` — see section 16.
 
 ### 5.4. `WeightScheme`
 
-| Значение         | Схема                         | Замечания |
-|------------------|-------------------------------|-----------|
-| `wsBM25`         | BM25                          | по умолчанию, рекомендуется |
-| `wsBM25Plus`     | BM25+                         | по комментарию — лучше для длинных документов |
+| Value            | Scheme                        | Notes |
+|------------------|-------------------------------|-------|
+| `wsBM25`         | BM25                          | default, recommended |
+| `wsBM25Plus`     | BM25+                         | according to the comment — better for long documents |
 | `wsTfIdf`        | TF-IDF                        | |
-| `wsBool`         | булева (вес 0)                | `score` бессмыслен, `smRelevance` не упорядочивает; не используйте `filterByScore` |
-| `wsTrad`         | традиционная Okapi            | |
-| `wsDLH`, `wsDPH` | DLH, DPH (DFR, без параметров)| |
-| `wsCoord`        | координационное соответствие  | вес = число совпавших термов |
-| `wsDice`         | коэффициент Дайса             | |
-| `wsInL2`, `wsPL2`| DFR-схемы                     | |
-| `wsLMDirichlet`  | языковая модель, сглаживание Дирихле | |
+| `wsBool`         | boolean (weight 0)            | `score` is meaningless, `smRelevance` does not order; do not use `filterByScore` |
+| `wsTrad`         | traditional Okapi             | |
+| `wsDLH`, `wsDPH` | DLH, DPH (DFR, parameter-free)| |
+| `wsCoord`        | coordination matching         | weight = number of matched terms |
+| `wsDice`         | Dice coefficient              | |
+| `wsInL2`, `wsPL2`| DFR schemes                   | |
+| `wsLMDirichlet`  | language model, Dirichlet smoothing | |
 
-Схема берётся из `opts.weightScheme` воркера, **но** применяется не везде (см. 21.3): учитывают её `search`, `searchWithExpansion`, `searchByGeo`; специализированные `searchBy*` и `searchCombined` всегда работают с `wsBM25`.
+The scheme is taken from the worker's `opts.weightScheme`, **but** it is not applied everywhere (see 21.3): `search`, `searchWithExpansion`, `searchByGeo` take it into account; the specialized `searchBy*` and `searchCombined` always work with `wsBM25`.
 
 ### 5.5. `IndexOptions`
 
-| Поле               | Тип           | По умолчанию | Назначение и граничные случаи |
-|--------------------|---------------|--------------|-------------------------------|
-| `stemLang`         | `string`      | `"russian"`  | язык стеммера; `""` или `"none"` — без стемминга; неизвестный язык → `XapianCppError`. Применяется **при создании** воркера: последующее изменение поля стеммер не меняет. Также служит меткой `lang` документов по умолчанию |
-| `maxResults`       | `int`         | `50`         | размер окна выдачи, если `limit ≤ 0` |
-| `chunkSize`        | `int`         | `65_536`     | **не используется** в текущей реализации (резерв) |
-| `ignoreHidden`     | `bool`        | `true`       | пропускать файлы и каталоги с именем, начинающимся с `.`; к корню обхода не применяется |
-| `followSymlinks`   | `bool`        | `false`      | следовать за символическими ссылками на файлы и каталоги |
-| `extensions`       | `seq[string]` | см. ниже     | белый список расширений для каталогов; пустой список — **любые** файлы, включая без расширения |
-| `ignoreDirs`       | `seq[string]` | см. ниже     | имена каталогов, пропускаемых целиком (точное совпадение, с учётом регистра, на любой глубине) |
-| `minFileSize`      | `int64`       | `1`          | нижняя граница размера; значение `0` отключает проверку (пустые файлы всё равно отвергнет `indexFile`) |
-| `maxFileSize`      | `int64`       | `0`          | верхняя граница; `0` — без ограничения |
-| `weightScheme`     | `WeightScheme`| `wsBM25`     | см. 5.4 |
-| `indexPositions`   | `bool`        | `true`       | хранить позиции термов; без них нет фраз, `NEAR` и нативных снипетов |
-| `useNativeSnippet` | `bool`        | `false`      | использовать `MSet::snippet()` (HTML со вставками `<b>`) |
-| `snippetLength`    | `int`         | `300`        | длина нативного снипета **в байтах**; ручной снипет всегда 200 символов |
-| `fallbackCp1251`   | `bool`        | `true`       | считать файл с невалидным UTF-8 текстом в windows-1251 |
+| Field              | Type          | Default      | Purpose and edge cases |
+|--------------------|---------------|--------------|------------------------|
+| `stemLang`         | `string`      | `"russian"`  | stemmer language; `""` or `"none"` — no stemming; unknown language → `XapianCppError`. Applied **when** the worker is **created**: changing the field later does not change the stemmer. Also serves as the default `lang` label of documents |
+| `maxResults`       | `int`         | `50`         | size of the result window if `limit ≤ 0` |
+| `chunkSize`        | `int`         | `65_536`     | **not used** in the current implementation (reserved) |
+| `ignoreHidden`     | `bool`        | `true`       | skip files and directories whose names start with `.`; not applied to the traversal root |
+| `followSymlinks`   | `bool`        | `false`      | follow symbolic links to files and directories |
+| `extensions`       | `seq[string]` | see below    | whitelist of extensions for directories; an empty list — **any** files, including those without an extension |
+| `ignoreDirs`       | `seq[string]` | see below    | names of directories skipped entirely (exact match, case-sensitive, at any depth) |
+| `minFileSize`      | `int64`       | `1`          | lower size bound; the value `0` disables the check (`indexFile` will reject empty files anyway) |
+| `maxFileSize`      | `int64`       | `0`          | upper bound; `0` — no limit |
+| `weightScheme`     | `WeightScheme`| `wsBM25`     | see 5.4 |
+| `indexPositions`   | `bool`        | `true`       | store term positions; without them there are no phrases, `NEAR` or native snippets |
+| `useNativeSnippet` | `bool`        | `false`      | use `MSet::snippet()` (HTML with inserted `<b>`) |
+| `snippetLength`    | `int`         | `300`        | native snippet length **in bytes**; the manual snippet is always 200 characters |
+| `fallbackCp1251`   | `bool`        | `true`       | treat a file with invalid UTF-8 as text in windows-1251 |
 
-Расширения по умолчанию (`extensions`):
+Default extensions (`extensions`):
 
 ```
 txt md rst org html htm xml json yaml yml toml csv tsv
@@ -365,63 +365,63 @@ nim py js ts go rs c cpp h hpp java kt cs rb php swift lua
 sh bash zsh fish sql r
 ```
 
-Каталоги по умолчанию (`ignoreDirs`):
+Default directories (`ignoreDirs`):
 
 ```
 .git .hg .svn node_modules .venv venv __pycache__ .idea .vscode build dist _build
 ```
 
-Пример настройки (поля изменяются как у обычного объекта):
+Configuration example (fields are modified like those of an ordinary object):
 
 ```nim
 var opts = defaultIndexOptions()
 opts.stemLang = "english"
 opts.extensions = @["md", "txt"]
-opts.maxFileSize = 5_000_000          # пропускать файлы > ~5 МБ
+opts.maxFileSize = 5_000_000          # skip files > ~5 MB
 opts.followSymlinks = true
 let idx = newIndexWorker("/var/lib/en-index", opts)
 ```
 
-Изменение опций уже созданного воркера (`ref object`) допустимо для «лёгких» полей, читаемых на каждом вызове:
+Changing the options of an already created worker (`ref object`) is acceptable for “lightweight” fields that are read on every call:
 
 ```nim
-sw.opts.useNativeSnippet = true       # включить нативные снипеты
-sw.opts.weightScheme = wsBM25Plus     # сменить схему весов (для функций, учитывающих её)
+sw.opts.useNativeSnippet = true       # enable native snippets
+sw.opts.weightScheme = wsBM25Plus     # change the weighting scheme (for functions that take it into account)
 sw.opts.maxResults = 20
 ```
 
-Поля `stemLang` и `indexPositions` после создания воркера и индексации менять нельзя (нарушится согласованность индекса, см. 7.5).
+The fields `stemLang` and `indexPositions` must not be changed after the worker has been created and indexing has been done (index consistency would be broken, see 7.5).
 
 ### 5.6. `SearchResult`
 
-| Поле            | Заполняется            | Описание |
-|-----------------|------------------------|----------|
-| `docId`         | всегда                 | номер документа в базе; **нестабилен** после `compactIndex` без `noRenumber` — храните путь, а не `docId` |
-| `path`          | всегда                 | значение `SLOT_PATH` |
-| `title`         | всегда                 | значение `SLOT_TITLE` |
-| `snippet`       | всегда                 | фрагмент (при поиске) или весь сохранённый текст (`getDocument`) |
-| `score`         | при поиске             | вес Xapian (`0` у `getDocument`) |
-| `percent`       | при поиске             | процент от максимально достижимого веса для запроса, 0–100 |
-| `rank`          | при поиске             | **абсолютная** позиция в выдаче с нуля (учитывает `first`); в форматировании выводится `rank + 1` |
-| `fileSize`      | если слот задан        | размер |
-| `modified`      | если слот задан        | `yyyyMMddHHmmss` |
-| `lang`, `fileType` | если слоты заданы   | метка языка и расширение |
-| `metadata`      | **никогда** модулем    | пустая таблица; предназначена для вашего кода (используется `groupByField`) |
-| `matchingTerms` | `withTerms = true` в `search` | совпавшие термы запроса документа (это основы, а не слова текста) |
-| `snippetIsHtml` | нативный снипет        | `true` — в `snippet` готовый HTML |
-| `geoDistance`   | `searchByGeo`          | расстояние в метрах; иначе `0.0` |
+| Field           | Filled in              | Description |
+|-----------------|------------------------|-------------|
+| `docId`         | always                 | document number in the database; **unstable** after `compactIndex` without `noRenumber` — store the path, not the `docId` |
+| `path`          | always                 | value of `SLOT_PATH` |
+| `title`         | always                 | value of `SLOT_TITLE` |
+| `snippet`       | always                 | fragment (in search) or the whole saved text (`getDocument`) |
+| `score`         | in search              | Xapian weight (`0` for `getDocument`) |
+| `percent`       | in search              | percentage of the maximum attainable weight for the query, 0–100 |
+| `rank`          | in search              | **absolute** zero-based position in the results (takes `first` into account); formatting outputs `rank + 1` |
+| `fileSize`      | if the slot is set     | size |
+| `modified`      | if the slot is set     | `yyyyMMddHHmmss` |
+| `lang`, `fileType` | if the slots are set | language label and extension |
+| `metadata`      | **never** by the module | empty table; intended for your code (used by `groupByField`) |
+| `matchingTerms` | `withTerms = true` in `search` | the query terms matched by the document (these are stems, not words of the text) |
+| `snippetIsHtml` | native snippet         | `true` — `snippet` contains ready-made HTML |
+| `geoDistance`   | `searchByGeo`          | distance in meters; otherwise `0.0` |
 
 ### 5.7. `SearchStats`
 
-| Поле             | Описание |
-|------------------|----------|
-| `totalLower`, `totalEstimated`, `totalUpper` | нижняя/ожидаемая/верхняя оценки числа совпадений. Точными они становятся лишь когда Xapian проверил все совпадения; `search` запрашивает проверку не менее `3 × limit` документов |
-| `returnedCount`  | число элементов в выдаче |
-| `queryTimeMs`    | **процессорное** время `getMSet` (`cpuTime`), без построения снипетов и без ожидания диска/потоков |
-| `correctedQuery` | исправленный по словарю запрос (только `search`/`searchWithExpansion`, не для `smBoolean`); `""` — исправлять нечего |
-| `maxWeight`      | максимальный достигнутый вес |
+| Field            | Description |
+|------------------|-------------|
+| `totalLower`, `totalEstimated`, `totalUpper` | lower/expected/upper estimates of the number of matches. They become exact only when Xapian has checked all matches; `search` requests checking of at least `3 × limit` documents |
+| `returnedCount`  | number of items in the results |
+| `queryTimeMs`    | **CPU** time of `getMSet` (`cpuTime`), excluding snippet building and excluding waiting for disk/threads |
+| `correctedQuery` | query corrected using the dictionary (only `search`/`searchWithExpansion`, not for `smBoolean`); `""` — nothing to correct |
+| `maxWeight`      | maximum weight attained |
 
-### 5.8. Воркеры и `SyncReport`
+### 5.8. Workers and `SyncReport`
 
 ```nim
 IndexWorker  = ref object   # dbPath, db, opts, stem, tgen, qparser, sortMode, closed
@@ -429,77 +429,77 @@ SearchWorker = ref object   # dbPath, db, opts, stem, qparser, closed
 SyncReport   = object       # added, updated, skipped, removed, failed: int
 ```
 
-Поля `IndexWorker.sortMode` и `IndexWorker.qparser` публичны, но модулем в рабочих сценариях не используются (поиск по `IndexWorker` строит временный парсер на каждый вызов).
+The fields `IndexWorker.sortMode` and `IndexWorker.qparser` are public but are not used by the module in working scenarios (searching via `IndexWorker` builds a temporary parser on every call).
 
 ---
 
-## 6. Обработка ошибок
+## 6. Error Handling
 
-### 6.1. Единый тип ошибки
+### 6.1. A single error type
 
 ```nim
 type XapianCppError* = object of CatchableError
 ```
 
-Шаблон `translateXapian` оборачивает тело в `try ... except XapianError` и поднимает `XapianCppError`, сообщение которого — `Xapian::Error::get_description()`: имя класса Xapian и текст.
+The `translateXapian` template wraps the body in `try ... except XapianError` and raises `XapianCppError`, whose message is `Xapian::Error::get_description()`: the Xapian class name and the text.
 
 ```nim
 try:
   let sw = newSearchWorker("/no/such/index")
   close(sw)
 except XapianCppError as e:
-  echo "Ошибка Xapian: " & e.msg
-  # Пример вывода (текст зависит от версии Xapian):
-  # Ошибка Xapian: DatabaseOpeningError: Couldn't stat '/no/such/index' ...
+  echo "Xapian error: " & e.msg
+  # Example output (the text depends on the Xapian version):
+  # Xapian error: DatabaseOpeningError: Couldn't stat '/no/such/index' ...
 ```
 
-### 6.2. Типовые ситуации
+### 6.2. Typical situations
 
-| Ситуация | Что произойдёт |
-|----------|----------------|
-| `newSearchWorker` на несуществующем каталоге | `XapianCppError` (`DatabaseOpeningError`) |
-| Второй `newIndexWorker` на ту же базу | `XapianCppError` (`DatabaseLockError`) — писатель один |
-| Родительский каталог базы не существует | `XapianCppError` при создании |
-| Неизвестный язык стеммера | `XapianCppError` (в `newStemSafe`) |
-| Синтаксическая ошибка в `smBoolean` (например, висящий оператор) | `XapianCppError` (`QueryParserError`) |
-| Читатель отстал более чем на ревизию от писателя | `XapianCppError` (`DatabaseModifiedError`) — вызовите `reopen` и повторите |
-| `deleteDocumentById` с несуществующим id | `XapianCppError` (`DocNotFoundError`) |
-| `getDocumentTerms` для несуществующего id | `XapianCppError` |
-| Пустой ключ в `setMetadata` | `XapianCppError` (`InvalidArgumentError`, по правилам Xapian) |
-| Недопустимые координаты (широта вне [−90; 90] или долгота вне [−180; 180]) в `indexDocumentWithGeo` | `XapianCppError` (`InvalidArgumentError`) |
-| Операции на закрытой базе (`close` уже вызван) | `XapianCppError`; проверка `w.closed` в методах не выполняется, пользуйтесь `isOpen` |
-| Пустой или состоящий из знаков препинания запрос | **не ошибка** — пустая выдача |
+| Situation | What happens |
+|-----------|--------------|
+| `newSearchWorker` on a nonexistent directory | `XapianCppError` (`DatabaseOpeningError`) |
+| A second `newIndexWorker` on the same database | `XapianCppError` (`DatabaseLockError`) — there is only one writer |
+| The parent directory of the database does not exist | `XapianCppError` on creation |
+| Unknown stemmer language | `XapianCppError` (in `newStemSafe`) |
+| Syntax error in `smBoolean` (e.g., a dangling operator) | `XapianCppError` (`QueryParserError`) |
+| A reader has fallen more than one revision behind the writer | `XapianCppError` (`DatabaseModifiedError`) — call `reopen` and retry |
+| `deleteDocumentById` with a nonexistent id | `XapianCppError` (`DocNotFoundError`) |
+| `getDocumentTerms` for a nonexistent id | `XapianCppError` |
+| Empty key in `setMetadata` | `XapianCppError` (`InvalidArgumentError`, per Xapian's rules) |
+| Invalid coordinates (latitude outside [−90; 90] or longitude outside [−180; 180]) in `indexDocumentWithGeo` | `XapianCppError` (`InvalidArgumentError`) |
+| Operations on a closed database (`close` has already been called) | `XapianCppError`; methods do not check `w.closed`, use `isOpen` |
+| A query that is empty or consists of punctuation | **not an error** — empty results |
 
-### 6.3. Функции, которые ошибки «глотают»
+### 6.3. Functions that “swallow” errors
 
-| Функция | Поведение при ошибке |
-|---------|----------------------|
-| `indexFile` | возвращает `false` (и `XapianError`, и `CatchableError`) |
-| `getSpellingSuggestion` | возвращает `""` |
-| `correctQuery` (внутренняя) | возвращает `""` |
+| Function | Behavior on error |
+|----------|-------------------|
+| `indexFile` | returns `false` (both `XapianError` and `CatchableError`) |
+| `getSpellingSuggestion` | returns `""` |
+| `correctQuery` (internal) | returns `""` |
 | `getDocument`, `getDocumentByPath`, `getDocumentData` | `none` / `""` |
-| `iterateSynonymKeys`, `getSynonyms` | пустой список (бэкенд без синонимов) |
-| `getDatabaseInfo` (поле `uuid`) | `""` для in-memory базы |
-| `search(IndexWorker)` при закрытии временного хэндла | игнорируется |
+| `iterateSynonymKeys`, `getSynonyms` | empty list (backend without synonyms) |
+| `getDatabaseInfo` (field `uuid`) | `""` for an in-memory database |
+| `search(IndexWorker)` when closing the temporary handle | ignored |
 
-### 6.4. Функции без перевода исключений
+### 6.4. Functions without exception translation
 
-Конструкторы запросов `buildValueRangeQuery`, `buildValueGeQuery`, `buildValueLeQuery`, `buildDateRangeQuery`, `buildSizeRangeQuery`, `buildExtensionQuery`, `andQuery`, `orQuery`, `andNotQuery`, `filterQuery`, а также `addGeoValue` не обёрнуты в `translateXapian`. Ошибки там маловероятны (некорректные аргументы), но если произойдут, то это «сырое» `XapianError`, **которое не ловится** `except CatchableError` (иерархия Xapian в `libXapian.nim` объявлена без `RootObj`). Для надёжности ловите их так:
+The query constructors `buildValueRangeQuery`, `buildValueGeQuery`, `buildValueLeQuery`, `buildDateRangeQuery`, `buildSizeRangeQuery`, `buildExtensionQuery`, `andQuery`, `orQuery`, `andNotQuery`, `filterQuery`, as well as `addGeoValue`, are not wrapped in `translateXapian`. Errors there are unlikely (invalid arguments), but if they do occur, it is a “raw” `XapianError`, which **is not caught** by `except CatchableError` (the Xapian hierarchy in `libXapian.nim` is declared without `RootObj`). To be safe, catch them like this:
 
 ```nim
 try:
   discard buildExtensionQuery("txt")
 except XapianError:
-  echo "ошибка конструктора запроса"
+  echo "query constructor error"
 ```
 
-Внутри `indexDocumentWithGeo` вызов `addGeoValue` защищён, поэтому недопустимые координаты приведут к обычному `XapianCppError`.
+Inside `indexDocumentWithGeo` the `addGeoValue` call is protected, so invalid coordinates lead to an ordinary `XapianCppError`.
 
 ---
 
-## 7. Жизненный цикл воркеров, видимость данных, многопроцессность
+## 7. Worker Lifecycle, Data Visibility, Multiprocessing
 
-### 7.1. Создание
+### 7.1. Creation
 
 ```nim
 proc newStemSafe*(lang: string): XapianStem
@@ -509,33 +509,33 @@ proc newInMemoryWorker*(opts: IndexOptions = defaultIndexOptions()): IndexWorker
 proc defaultIndexOptions*(): IndexOptions
 ```
 
-**`newStemSafe(lang)`** — стеммер по имени языка. `""` и `"none"` (в любом регистре) дают «пустой» стеммер. Названия — английские по классификации Snowball (`"russian"`, `"english"`, `"german"`, ...); список даёт `getStemLanguages()`.
+**`newStemSafe(lang)`** — a stemmer by language name. `""` and `"none"` (in any case) give an “empty” stemmer. The names are English, following the Snowball classification (`"russian"`, `"english"`, `"german"`, ...); the list is provided by `getStemLanguages()`.
 
-Граничные случаи:
+Edge cases:
 
-* Русский стеммер **не изменяет** латинские слова: в смешанном русско-английском корпусе английские слова индексируются без стемминга, и запрос «documents» не найдёт «document».
-* Метка языка документа (`lang` в `indexDocument`) **не влияет** на стемминг: основы всегда строятся стеммером воркера.
+* The Russian stemmer **does not change** Latin-script words: in a mixed Russian-English corpus, English words are indexed without stemming, and the query “documents” will not find “document”.
+* The document's language label (`lang` in `indexDocument`) **does not affect** stemming: stems are always built by the worker's stemmer.
 
-**`newIndexWorker(path, opts)`** — открывает или создаёт базу (`DB_CREATE_OR_OPEN`) для записи.
+**`newIndexWorker(path, opts)`** — opens or creates a database (`DB_CREATE_OR_OPEN`) for writing.
 
-* Каталог базы создаётся, если его родитель существует; при отсутствии родителя — ошибка.
-* Подключается словарь орфографии (`TERMGEN_SPELLING`) — для дисковых баз.
-* **Не передавайте `":memory:"`**: функция создаст на диске каталог с таким именем, а часть внутренней логики (в том числе пропуск словаря орфографии, поиск по `w.db`) будет считать базу in-memory. Для базы в памяти используйте `newInMemoryWorker`.
-* Блокировка: одновременно возможен один писатель на каталог.
+* The database directory is created if its parent exists; if the parent is missing, it is an error.
+* The spelling dictionary (`TERMGEN_SPELLING`) is attached — for on-disk databases.
+* **Do not pass `":memory:"`**: the function will create a directory with that name on disk, while part of the internal logic (including skipping the spelling dictionary, searching via `w.db`) will consider the database in-memory. For an in-memory database use `newInMemoryWorker`.
+* Locking: only one writer per directory is possible at a time.
 
-**`newSearchWorker(path, stemLang)`** — открывает базу на чтение. Создаёт собственный набор `opts` по умолчанию (`maxResults = 50` и т. д.) с указанным `stemLang`.
+**`newSearchWorker(path, stemLang)`** — opens a database for reading. It creates its own set of default `opts` (`maxResults = 50`, etc.) with the specified `stemLang`.
 
-* Язык стеммера **обязан совпадать** с языком, использованным при индексации (по умолчанию в обоих случаях `"russian"`); иначе запросы будут строиться по другим основам и находить меньше документов.
-* Базы, созданные Xapian 1.4 в устаревших бэкендах, могут не открываться (в 2.x удалены `chert` и др.).
+* The stemmer language **must match** the language used during indexing (by default `"russian"` in both cases); otherwise queries will be built from different stems and find fewer documents.
+* Databases created by Xapian 1.4 with obsolete backends may fail to open (`chert` and others were removed in 2.x).
 
-**`newInMemoryWorker(opts)`** — база в памяти (`dbPath == ":memory:"`).
+**`newInMemoryWorker(opts)`** — an in-memory database (`dbPath == ":memory:"`).
 
-* Нет словаря орфографии: `getSpellingSuggestion` возвращает `""`, `correctedQuery` пуст.
-* Нет `UUID`, синонимов (функции чтения синонимов вернут пустые списки).
-* При `close` или завершении процесса данные теряются.
-* `search(IndexWorker)` для неё читает ту же базу и видит **незакоммиченные** изменения.
+* No spelling dictionary: `getSpellingSuggestion` returns `""`, `correctedQuery` is empty.
+* No `UUID`, no synonyms (the synonym reading functions return empty lists).
+* On `close` or process termination the data is lost.
+* `search(IndexWorker)` for it reads the same database and sees **uncommitted** changes.
 
-### 7.2. Закрытие и состояние
+### 7.2. Closing and state
 
 ```nim
 proc isOpen*(w: IndexWorker): bool
@@ -544,28 +544,28 @@ proc close*(w: IndexWorker)
 proc close*(w: SearchWorker)
 ```
 
-* `close(IndexWorker)` выполняет `commit`, затем `close` и ставит `closed = true`. Повторный вызов безопасен.
-* `close(SearchWorker)` закрывает хэндл чтения.
-* После `close` любые другие операции на воркере приведут к `XapianCppError`; проверку `closed` процедуры не делают.
-* **Опасность:** `SearchWorker`, полученный из `asSearchWorker(idx)`, делит базу с `IndexWorker`. По семантике `Xapian::Database` хэндлы разделяют внутреннее состояние, поэтому закрывать такой `SearchWorker` не следует, пока нужен `IndexWorker`. Закрывайте только `IndexWorker`.
+* `close(IndexWorker)` performs `commit`, then `close`, and sets `closed = true`. Calling it again is safe.
+* `close(SearchWorker)` closes the read handle.
+* After `close`, any other operations on the worker lead to `XapianCppError`; the procedures do not check `closed`.
+* **Danger:** a `SearchWorker` obtained from `asSearchWorker(idx)` shares the database with the `IndexWorker`. By the semantics of `Xapian::Database`, the handles share internal state, so such a `SearchWorker` should not be closed while the `IndexWorker` is still needed. Close only the `IndexWorker`.
 
-### 7.3. `asSearchWorker` и `reopen`
+### 7.3. `asSearchWorker` and `reopen`
 
 ```nim
 proc asSearchWorker*(w: IndexWorker): SearchWorker
 proc reopen*(w: SearchWorker): bool
 ```
 
-`asSearchWorker` — `SearchWorker` поверх той же базы, что и `IndexWorker` (ничего не копируется). Его запросы видят **и незакоммиченные** изменения. Используйте для in-memory баз и для «живого» поиска во время индексации. После `clearIndex(idx)` или `close(idx)` созданный ранее `asSearchWorker` недействителен — создайте новый.
+`asSearchWorker` — a `SearchWorker` over the same database as the `IndexWorker` (nothing is copied). Its queries see **uncommitted** changes **too**. Use it for in-memory databases and for “live” search during indexing. After `clearIndex(idx)` or `close(idx)`, a previously created `asSearchWorker` is invalid — create a new one.
 
-`reopen` подхватывает ревизии, зафиксированные другим процессом; возвращает `true`, если появилась новая ревизия.
+`reopen` picks up revisions committed by another process; it returns `true` if a new revision has appeared.
 
-Типичный паттерн «читатель при активном писателе»:
+A typical “reader with an active writer” pattern:
 
 ```nim
 proc safeSearch(sw: SearchWorker, q: string): (seq[SearchResult], SearchStats) =
-  # Если писатель успел сделать несколько коммитов, Xapian бросает
-  # DatabaseModifiedError: переоткрываем базу и повторяем запрос один раз.
+  # If the writer has managed to make several commits, Xapian throws
+  # DatabaseModifiedError: reopen the database and repeat the query once.
   try:
     result = search(sw, q)
   except XapianCppError:
@@ -573,46 +573,46 @@ proc safeSearch(sw: SearchWorker, q: string): (seq[SearchResult], SearchStats) =
     result = search(sw, q)
 ```
 
-### 7.4. Таблица видимости данных
+### 7.4. Data visibility table
 
-| Операция | Какие изменения писателя видит |
-|----------|-------------------------------|
-| `search(IndexWorker, ...)` — дисковая база | только **закоммиченные** (каждый вызов открывает новый read-only хэндл) |
-| `search(IndexWorker, ...)` — in-memory | все |
-| `SearchWorker` из `newSearchWorker` | снимок на момент открытия/`reopen` |
-| `SearchWorker` из `asSearchWorker` | все, включая незакоммиченные |
-| `getDocCount(IndexWorker)`, `getIndexStats` | через хэндл записи (по комментарию в коде — «кэш»; для точности после удалений используйте `getDocCountFresh`) |
-| `getDocCountFresh` | только закоммиченные (отдельный read-only хэндл) |
-| `findDocIdByPath`, внутренние проверки инкрементальной индексации | через хэндл записи (видят незакоммиченное) |
-| `getIndexedPaths` | вызывает `commit`, затем читает |
+| Operation | Which of the writer's changes it sees |
+|-----------|---------------------------------------|
+| `search(IndexWorker, ...)` — on-disk database | only **committed** ones (each call opens a new read-only handle) |
+| `search(IndexWorker, ...)` — in-memory | all |
+| `SearchWorker` from `newSearchWorker` | a snapshot as of opening/`reopen` |
+| `SearchWorker` from `asSearchWorker` | all, including uncommitted ones |
+| `getDocCount(IndexWorker)`, `getIndexStats` | via the write handle (according to the code comment — a “cache”; for accuracy after deletions use `getDocCountFresh`) |
+| `getDocCountFresh` | only committed ones (a separate read-only handle) |
+| `findDocIdByPath`, internal checks of incremental indexing | via the write handle (see uncommitted data) |
+| `getIndexedPaths` | calls `commit`, then reads |
 
-Что делает фиксацию (`commit`):
+What performs a commit (`commit`):
 
-| Функция | Делает `commit`? |
-|---------|------------------|
-| `indexDocument`, `indexDocumentWithGeo`, `indexFile` | **нет** |
-| `indexDirectory`, `indexDirectoryProgress`, `indexStrings`, `indexDirectoryIncremental` | да, один раз в конце |
-| `deleteDocument`, `deleteDocumentById` | да, после каждого вызова (медленно для массовых удалений) |
-| `deleteByPathPrefix`, `getIndexedPaths`, `compactIndex`, `clearIndex`, `close` | да |
-| `commitIndex` | да (явная фиксация) |
+| Function | Does it `commit`? |
+|----------|-------------------|
+| `indexDocument`, `indexDocumentWithGeo`, `indexFile` | **no** |
+| `indexDirectory`, `indexDirectoryProgress`, `indexStrings`, `indexDirectoryIncremental` | yes, once at the end |
+| `deleteDocument`, `deleteDocumentById` | yes, after every call (slow for bulk deletions) |
+| `deleteByPathPrefix`, `getIndexedPaths`, `compactIndex`, `clearIndex`, `close` | yes |
+| `commitIndex` | yes (explicit commit) |
 
-Xapian сам сбрасывает накопленные изменения при превышении внутреннего порога (по умолчанию порядка 10 000 изменений), но полагаться на это нельзя. После серии `indexDocument` вызывайте `commitIndex`.
+Xapian flushes accumulated changes on its own when an internal threshold is exceeded (by default on the order of 10,000 changes), but you cannot rely on this. After a series of `indexDocument` calls, call `commitIndex`.
 
-### 7.5. Согласованность параметров индекса и поиска
+### 7.5. Consistency of indexing and search parameters
 
-| Параметр | Требование |
-|----------|------------|
-| `stemLang` | одинаков при индексации и поиске; при смене — переиндексация (`clearIndex` + повторная индексация) |
-| `indexPositions` | постоянен для базы; смешанная база даёт разные результаты фразового поиска для старых и новых документов |
-| набор префиксов | менять нельзя (поля запросов жёстко заданы) |
+| Parameter | Requirement |
+|-----------|-------------|
+| `stemLang` | the same for indexing and searching; if changed — reindex (`clearIndex` + index again) |
+| `indexPositions` | constant for a database; a mixed database gives different phrase search results for old and new documents |
+| set of prefixes | cannot be changed (the query fields are hard-coded) |
 
-### 7.6. Потоки и процессы
+### 7.6. Threads and processes
 
-* Воркеры **не потокобезопасны**; на каждый поток — свой `SearchWorker`.
-* `cstring`-геттеры `libXapian` используют `thread_local` буфер места вызова — результат нужно копировать (`$x`) сразу; все функции модуля это делают.
-* Один писатель на базу; читатели могут работать одновременно (в том числе из других процессов) и подхватывают изменения через `reopen`.
+* Workers are **not thread-safe**; each thread needs its own `SearchWorker`.
+* The `cstring` getters of `libXapian` use a `thread_local` buffer of the call site — the result must be copied (`$x`) immediately; all functions of the module do this.
+* One writer per database; readers can work concurrently (including from other processes) and pick up changes via `reopen`.
 
-### 7.7. Метаданные и счётчики
+### 7.7. Metadata and counters
 
 ```nim
 proc getDocCount*(w: IndexWorker | SearchWorker): uint64
@@ -625,25 +625,25 @@ proc getTermFreq*(w: SearchWorker, term: string): uint64
 proc getSpellingSuggestion*(w: SearchWorker, word: string): string
 ```
 
-(Для краткости перегрузки показаны через `|`; в исходнике это отдельные процедуры.)
+(For brevity the overloads are shown with `|`; in the source they are separate procedures.)
 
-* `getLastDocId` — наибольший использованный `docid`; **не** равен числу документов (после удалений меньше `getLastDocId`).
-* `getMetadata` для несуществующего ключа возвращает `""`. `setMetadata` с пустым значением удаляет ключ (семантика Xapian); с пустым **ключом** — ошибка. Изменение видно читателям после `commit`.
-* `getTermFreq` — число документов, содержащих терм. Терм надо задавать в «индексной» форме: основа в нижнем регистре или с префиксом, например `"Lrussian"`, `"E.txt"`, `"кошк"`.
-* `getSpellingSuggestion` — исправление слова по словарю; для in-memory и баз без словаря — `""`; если слово «правильное» (в словаре и часто встречается) — тоже `""`.
+* `getLastDocId` — the largest `docid` used; it is **not** equal to the number of documents (after deletions the count is less than `getLastDocId`).
+* `getMetadata` for a nonexistent key returns `""`. `setMetadata` with an empty value deletes the key (Xapian semantics); with an empty **key** it is an error. The change is visible to readers after `commit`.
+* `getTermFreq` — the number of documents containing the term. The term must be given in its “index” form: a lowercase stem or with a prefix, for example `"Lrussian"`, `"E.txt"`, `"кошк"`.
+* `getSpellingSuggestion` — correction of a word using the dictionary; for in-memory databases and databases without a dictionary — `""`; if the word is “correct” (in the dictionary and frequent) — also `""`.
 
 ```nim
 setMetadata(idx, "owner", "ZS Africa Solutions")
 commitIndex(idx)
-echo getMetadata(sw, "owner")       # после reopen(sw) у читателя
-echo getTermFreq(sw, "E.md")        # сколько .md-документов в базе
+echo getMetadata(sw, "owner")       # after reopen(sw) on the reader
+echo getTermFreq(sw, "E.md")        # how many .md documents are in the database
 ```
 
 ---
 
-## 8. Файловый слой: сканирование, фильтры, декодирование, извлечение текста
+## 8. File Layer: Scanning, Filters, Decoding, Text Extraction
 
-### 8.1. Фильтры
+### 8.1. Filters
 
 ```nim
 proc shouldSkip*(filePath: string, opts: IndexOptions): bool
@@ -651,28 +651,28 @@ proc shouldSkipDir*(dirPath: string, opts: IndexOptions): bool
 proc filterByExtension*(files: seq[string], exts: seq[string]): seq[string]
 ```
 
-**`shouldSkip`** проверяет только имя файла и размер:
+**`shouldSkip`** checks only the file name and size:
 
-* `ignoreHidden` и имя начинается с `.` → пропустить;
-* `minFileSize > 0` и размер меньше → пропустить; `maxFileSize > 0` и размер больше → пропустить;
-* если размер определить нельзя (ошибка `getFileSize`) — размерные проверки **не** отсекают файл.
+* `ignoreHidden` and the name starts with `.` → skip;
+* `minFileSize > 0` and the size is smaller → skip; `maxFileSize > 0` and the size is larger → skip;
+* if the size cannot be determined (`getFileSize` error), the size checks do **not** filter the file out.
 
-Компоненты пути выше имени файла **не проверяются** (раньше проверка всех компонентов приводила к пропуску всего при корне вида `/home/u/build/src`).
+Path components above the file name are **not checked** (previously, checking all components caused everything to be skipped with a root like `/home/u/build/src`).
 
-**`shouldSkipDir`** — каталог пропускается, если он скрытый (при `ignoreHidden`) или его имя входит в `ignoreDirs`. Имя берётся как `name & ext`, поэтому каталог `foo.d` сравнивается как `foo.d`.
+**`shouldSkipDir`** — a directory is skipped if it is hidden (with `ignoreHidden`) or its name is in `ignoreDirs`. The name is taken as `name & ext`, so the directory `foo.d` is compared as `foo.d`.
 
 **`filterByExtension`**:
 
-* пустой `exts` → возвращает список без изменений (любые файлы, включая без расширения);
-* расширения нормализуются: `"TXT"`, `".txt"`, `"txt"` равнозначны;
-* сравнивается только **последнее** расширение: у `archive.tar.gz` это `.gz`;
-* файл без расширения при непустом списке всегда отсеивается.
+* empty `exts` → returns the list unchanged (any files, including those without an extension);
+* extensions are normalized: `"TXT"`, `".txt"`, `"txt"` are equivalent;
+* only the **last** extension is compared: for `archive.tar.gz` it is `.gz`;
+* a file without an extension is always filtered out when the list is non-empty.
 
 ```nim
 let opts = defaultIndexOptions()
-echo shouldSkip("/home/maria/.bashrc", opts)            # true  (скрытый)
+echo shouldSkip("/home/maria/.bashrc", opts)            # true  (hidden)
 echo shouldSkipDir("/home/maria/project/node_modules", opts)   # true
-echo shouldSkipDir("/home/maria/build/src", opts)       # false (src), «build» — выше по пути
+echo shouldSkipDir("/home/maria/build/src", opts)       # false (src), “build” is higher up the path
 echo filterByExtension(@["a.TXT", "b.md", "c", "d.tar.gz"], @["txt", ".gz"])
 # → @["a.TXT", "d.tar.gz"]
 ```
@@ -684,28 +684,28 @@ proc scanFiles*(path: string, recursive: bool = true,
                 opts: IndexOptions = defaultIndexOptions()): seq[string]
 ```
 
-Правила обхода:
+Traversal rules:
 
-| Ситуация | Результат |
-|----------|-----------|
-| `path` — файл | `@[path]` без каких-либо фильтров (в т. ч. скрытый, любой размер, любое расширение) |
-| `path` не существует | пустой список, **без ошибки** |
-| обычный файл | включается, если `shouldSkip = false` |
-| символическая ссылка на файл | включается только при `followSymlinks` и `shouldSkip = false` |
-| символическая ссылка на каталог | обход только при `followSymlinks` и `recursive`; путь разворачивается через `expandFilename` |
-| каталог | обход при `recursive` и `shouldSkipDir = false` |
-| цикл ссылок | защита множеством `visited` (по реальному пути каталога): повторно каталог не обходится |
-| нечитаемый подкаталог | как правило молча пропускается (`walkDir` без `checkDir`) |
+| Situation | Result |
+|-----------|--------|
+| `path` is a file | `@[path]` without any filters (including hidden, any size, any extension) |
+| `path` does not exist | empty list, **without an error** |
+| regular file | included if `shouldSkip = false` |
+| symbolic link to a file | included only with `followSymlinks` and `shouldSkip = false` |
+| symbolic link to a directory | traversed only with `followSymlinks` and `recursive`; the path is resolved via `expandFilename` |
+| directory | traversed with `recursive` and `shouldSkipDir = false` |
+| link cycle | protected by the `visited` set (by the directory's real path): a directory is not traversed twice |
+| unreadable subdirectory | usually skipped silently (`walkDir` without `checkDir`) |
 
-Граничные случаи:
+Edge cases:
 
-* Корневой `path` не проверяется на `ignoreHidden`/`ignoreDirs`: каталог `~/.config/app` можно индексировать явно, хотя вложенные скрытые каталоги будут пропущены.
-* Порядок результатов определяется файловой системой и **не отсортирован**; следовательно, `docid` при повторной индексации с нуля могут получиться другими.
-* Битая ссылка на файл при `followSymlinks = true` попадёт в список (размер не определить), но затем `indexFile` вернёт `false`.
-* Файл, доступный по двум путям (оригинал и ссылка), будет проиндексирован как **два** документа.
-* Расширения здесь **не** фильтруются; фильтр применяют `indexDirectory` и родственные функции.
+* The root `path` is not checked against `ignoreHidden`/`ignoreDirs`: the directory `~/.config/app` can be indexed explicitly, although nested hidden directories will be skipped.
+* The order of results is determined by the file system and is **not sorted**; consequently, `docid`s may turn out differently when reindexing from scratch.
+* A broken file link with `followSymlinks = true` will get into the list (the size cannot be determined), but `indexFile` will then return `false`.
+* A file accessible via two paths (the original and a link) will be indexed as **two** documents.
+* Extensions are **not** filtered here; the filter is applied by `indexDirectory` and related functions.
 
-### 8.3. Декодирование содержимого
+### 8.3. Content decoding
 
 ```nim
 proc cp1251ToUtf8*(raw: string): string
@@ -713,33 +713,33 @@ proc utf16ToUtf8*(raw: string, bigEndian: bool): string
 proc decodeText*(raw: string, fallbackCp1251: bool = true): string
 ```
 
-**`decodeText`** по порядку:
+**`decodeText`**, in order:
 
-1. BOM `FF FE` → UTF-16 LE; `FE FF` → UTF-16 BE (BOM снимается).
-2. BOM UTF-8 (`EF BB BF`) снимается.
-3. Нулевой байт в первых 8192 байтах → «бинарные данные», результат `""`.
-4. Если `fallbackCp1251` и `validateUtf8(text) >= 0` (невалидный UTF-8) → `cp1251ToUtf8`.
-5. Иначе текст возвращается как есть.
+1. BOM `FF FE` → UTF-16 LE; `FE FF` → UTF-16 BE (the BOM is removed).
+2. A UTF-8 BOM (`EF BB BF`) is removed.
+3. A null byte in the first 8192 bytes → “binary data”, the result is `""`.
+4. If `fallbackCp1251` and `validateUtf8(text) >= 0` (invalid UTF-8) → `cp1251ToUtf8`.
+5. Otherwise the text is returned as is.
 
-Граничные случаи:
+Edge cases:
 
-| Вход | Результат |
-|------|-----------|
-| UTF-16 **без BOM** | содержит нули → считается бинарным → `""` (файл не индексируется) |
-| пустая строка | `""` |
-| невалидный UTF-8 при `fallbackCp1251 = false` | текст как есть (некорректные байты попадут в Xapian) |
-| текст в KOI8-R / cp866 / ISO-8859-x | не определяется: будет «декодирован» как windows-1251 (получится мусор) |
-| корректный UTF-8 | не меняется; редкий windows-1251-текст, случайно являющийся валидным UTF-8, не распознаётся |
-| нулевой байт позже 8192-го байта | проверка не сработает; `cstring`-API при индексации оборвёт текст на нём — остальное **не будет проиндексировано** |
+| Input | Result |
+|-------|--------|
+| UTF-16 **without BOM** | contains zeros → considered binary → `""` (the file is not indexed) |
+| empty string | `""` |
+| invalid UTF-8 with `fallbackCp1251 = false` | text as is (the invalid bytes get into Xapian) |
+| text in KOI8-R / cp866 / ISO-8859-x | not detected: it will be “decoded” as windows-1251 (producing garbage) |
+| valid UTF-8 | unchanged; a rare windows-1251 text that happens to be valid UTF-8 is not recognized |
+| null byte after the 8192nd byte | the check will not trigger; the `cstring` API will cut the text off at it during indexing — the rest **will not be indexed** |
 
-**`cp1251ToUtf8`**: байты `0x00–0x7F` без изменений; `0xC0–0xFF` → `U+0410…U+044F`; диапазон `0x80–0xBF` — по таблице; неопределённый байт `0x98` заменяется пробелом.
+**`cp1251ToUtf8`**: bytes `0x00–0x7F` are unchanged; `0xC0–0xFF` → `U+0410…U+044F`; the range `0x80–0xBF` — by a table; the undefined byte `0x98` is replaced with a space.
 
 ```nim
 echo cp1251ToUtf8("\xCF\xF0\xE8\xE2\xE5\xF2")        # Привет
-echo cp1251ToUtf8("\x98")                            # " " (пробел)
+echo cp1251ToUtf8("\x98")                            # " " (space)
 ```
 
-**`utf16ToUtf8`**: BOM (`U+FEFF`) внутри данных отбрасывается; суррогатные пары собираются; нечётный завершающий байт отбрасывается; «одинокий» суррогат кодируется как есть (получится невалидная последовательность UTF-8).
+**`utf16ToUtf8`**: a BOM (`U+FEFF`) inside the data is discarded; surrogate pairs are combined; an odd trailing byte is discarded; a “lone” surrogate is encoded as is (producing an invalid UTF-8 sequence).
 
 ```nim
 echo utf16ToUtf8("\x1F\x04\x40\x04\x38\x04\x32\x04\x35\x04\x42\x04", false)   # Привет
@@ -751,29 +751,29 @@ echo utf16ToUtf8("\x1F\x04\x40\x04\x38\x04\x32\x04\x35\x04\x42\x04", false)   # 
 proc decodeEntities*(text: string): string
 ```
 
-Поддерживаются `&amp; &lt; &gt; &quot; &apos; &nbsp;` (последняя даёт обычный пробел), десятичные `&#1055;` и шестнадцатеричные `&#x41F;` числовые ссылки. Окно поиска `;` — не более 9 символов после `&`.
+Supported are `&amp; &lt; &gt; &quot; &apos; &nbsp;` (the last one yields an ordinary space), decimal `&#1055;` and hexadecimal `&#x41F;` numeric references. The search window for `;` is at most 9 characters after `&`.
 
-| Вход | Результат |
-|------|-----------|
-| `&mdash;`, `&laquo;`, `&copy;` | **не** декодируются (остаются буквально) |
-| `AT&T` (без `;` рядом) | без изменений |
-| `&#x110000;` (больше `0x10FFFF`) | без изменений |
-| `&#xZZ;` | без изменений (ошибка разбора подавляется) |
-| `&#0;` | вставляется нулевой символ; последующая индексация по `cstring` обрежет текст — крайне редкий случай |
+| Input | Result |
+|-------|--------|
+| `&mdash;`, `&laquo;`, `&copy;` | **not** decoded (remain literally) |
+| `AT&T` (no `;` nearby) | unchanged |
+| `&#x110000;` (greater than `0x10FFFF`) | unchanged |
+| `&#xZZ;` | unchanged (the parse error is suppressed) |
+| `&#0;` | a null character is inserted; subsequent indexing via `cstring` will truncate the text — an extremely rare case |
 
-Внутренняя `stripMarkup` (применяется к `.html .htm .xml .xhtml`):
+The internal `stripMarkup` (applied to `.html .htm .xml .xhtml`):
 
-* удаляет комментарии `<!-- -->` (незакрытый — до конца файла);
-* удаляет **содержимое** `<script>` и `<style>` целиком;
-* каждый тег заменяется пробелом, затем декодируются сущности и схлопываются пробелы.
+* removes comments `<!-- -->` (an unclosed one — to the end of the file);
+* removes the **contents** of `<script>` and `<style>` entirely;
+* replaces each tag with a space, then decodes entities and collapses spaces.
 
-Ограничения:
+Limitations:
 
-* Слово, разорванное тегом (`<b>П</b>ривет`), превращается в два слова («П ривет»).
-* Одиночный символ `<` в тексте (формулы, «a < b») «съедает» всё до ближайшего `>`; при отсутствии `>` — до конца файла.
-* `>` внутри значения атрибута завершает тег досрочно.
-* Секции `<![CDATA[ ... ]]>` специальным образом не обрабатываются (текст внутри, содержащий `>`, будет искажён).
-* Сущности декодируются **после** удаления тегов, поэтому экранированный `&lt;b&gt;` останется в тексте как литерал `<b>`.
+* A word broken by a tag (`<b>П</b>ривет`) turns into two words (“П ривет”).
+* A lone `<` character in the text (formulas, “a < b”) “eats” everything up to the nearest `>`; if there is no `>` — to the end of the file.
+* A `>` inside an attribute value ends the tag prematurely.
+* `<![CDATA[ ... ]]>` sections are not handled in any special way (text inside that contains `>` will be distorted).
+* Entities are decoded **after** tags are removed, so an escaped `&lt;b&gt;` remains in the text as the literal `<b>`.
 
 ### 8.5. `extractText`
 
@@ -781,19 +781,19 @@ proc decodeEntities*(text: string): string
 proc extractText*(filePath: string, fallbackCp1251: bool = true): string
 ```
 
-| Расширение (в нижнем регистре) | Поведение |
-|--------------------------------|-----------|
+| Extension (lowercase) | Behavior |
+|-----------------------|----------|
 | `.html .htm .xml .xhtml` | `stripMarkup` |
-| `.json` | собираются **строки**: ключи и строковые значения (числа, `true/false/null` отбрасываются), через пробел; при ошибке разбора (в т. ч. JSON Lines, комментарии) — исходный текст |
-| любое другое | декодированный текст без изменений |
+| `.json` | **strings** are collected: keys and string values (numbers, `true/false/null` are discarded), separated by spaces; on a parse error (including JSON Lines, comments) — the source text |
+| any other | decoded text unchanged |
 
-Граничные случаи:
+Edge cases:
 
-* Нечитаемый файл (нет прав, исчез) → `""` (без исключения).
-* Файл читается **целиком** в память (`readFile`); `chunkSize` не используется. Для очень больших файлов задайте `maxFileSize`.
-* `.xhtml` обрабатывается, но в списке расширений по умолчанию его нет — добавьте в `extensions`.
-* Содержимое `.csv`, `.yaml`, `.md` и т. п. не разбирается: индексируется как обычный текст (запятые и разметка отсекаются `TermGenerator`).
-* Вложенность JSON обрабатывается рекурсивно; патологически глубокий JSON теоретически способен исчерпать стек.
+* An unreadable file (no permissions, disappeared) → `""` (without an exception).
+* The file is read **entirely** into memory (`readFile`); `chunkSize` is not used. For very large files, set `maxFileSize`.
+* `.xhtml` is processed, but it is not in the default extension list — add it to `extensions`.
+* The contents of `.csv`, `.yaml`, `.md` and the like are not parsed: they are indexed as plain text (commas and markup are cut off by `TermGenerator`).
+* JSON nesting is handled recursively; pathologically deep JSON could theoretically exhaust the stack.
 
 ```nim
 echo extractText("/tmp/config.json")
@@ -802,7 +802,7 @@ echo extractText("/tmp/config.json")
 
 ---
 
-## 9. Индексация и обслуживание индекса
+## 9. Indexing and Index Maintenance
 
 ### 9.1. `indexDocument`
 
@@ -811,31 +811,31 @@ proc indexDocument*(w: IndexWorker, path: string, content: string,
                     title: string = "", lang: string = ""): XapianDocId {.discardable.}
 ```
 
-Индексирует произвольную пару «идентификатор + текст»: путь может быть URI, а текст — откуда угодно. Если документ с тем же `path` уже есть — **заменяется** (`replaceDocument`).
+Indexes an arbitrary “identifier + text” pair: the path may be a URI, and the text may come from anywhere. If a document with the same `path` already exists, it is **replaced** (`replaceDocument`).
 
-Метаданные: заголовок — `title` или имя из пути; расширение — из пути; язык — `lang` или `stemLang`; время — текущее; размер — `len(content)`.
+Metadata: title — `title` or the name from the path; extension — from the path; language — `lang` or `stemLang`; time — current; size — `len(content)`.
 
-Граничные случаи:
+Edge cases:
 
-| Ситуация | Поведение |
-|----------|-----------|
-| `content = ""` | документ создаётся (индексируется только заголовок и служебные термы) |
-| `title = ""` и путь вида `wiki://Кошка` | заголовок — результат `splitFile(path).name` (`Кошка`); у путей без слеша — весь путь без «расширения» после последней точки |
-| путь без точки (`README`) | расширение пустое: терм `E` без значения, слот `SLOT_TYPE` пуст; находится `searchByExtension(sw, "")` |
-| путь длиннее 240 байт | нет терма `P`, `path:` не работает; поиск — `searchByPath` |
-| `content` с нулевым байтом | текст обрезается на нём (индексирование через `cstring`) |
-| `content` > 64 КиБ | индексируется полностью, хранится 65 535 байт |
-| `lang = "english"` при `stemLang = "russian"` | меняется только метка и терм `Lenglish`, стемминг остаётся русским |
-| повторный вызов с тем же `path` | перезапись, возвращается `docid` (обычно прежний) |
-| нет `commit` | изменения не видны читателям, пока не будет `commitIndex`/`close` |
+| Situation | Behavior |
+|-----------|----------|
+| `content = ""` | the document is created (only the title and internal terms are indexed) |
+| `title = ""` and a path like `wiki://Кошка` | the title is the result of `splitFile(path).name` (`Кошка`); for paths without a slash — the whole path without the “extension” after the last dot |
+| path without a dot (`README`) | the extension is empty: term `E` without a value, slot `SLOT_TYPE` empty; found by `searchByExtension(sw, "")` |
+| path longer than 240 bytes | no `P` term, `path:` does not work; search with `searchByPath` |
+| `content` with a null byte | the text is truncated at it (indexing via `cstring`) |
+| `content` > 64 KiB | indexed in full, 65,535 bytes are stored |
+| `lang = "english"` with `stemLang = "russian"` | only the label and the `Lenglish` term change, stemming remains Russian |
+| repeated call with the same `path` | overwrite, the `docid` is returned (usually the previous one) |
+| no `commit` | changes are not visible to readers until `commitIndex`/`close` |
 
-Пример:
+Example:
 
 ```nim
 indexDocument(idx, "wiki://Кошка", "Кошки — домашние хищные млекопитающие.",
               title = "Кошка", lang = "russian")
 indexDocument(idx, "wiki://Кошка", "Обновлённый текст статьи про кошек.",
-              title = "Кошка")                      # заменит предыдущий документ
+              title = "Кошка")                      # will replace the previous document
 commitIndex(idx)
 ```
 
@@ -845,26 +845,26 @@ commitIndex(idx)
 proc indexFile*(w: IndexWorker, filePath: string): bool
 ```
 
-Возвращает `true` только при успешной записи. Возвращает `false`, если:
+Returns `true` only on a successful write. Returns `false` if:
 
-* файл скрыт при `ignoreHidden` или не проходит размерный фильтр (`shouldSkip`);
-* файл не существует (`fileExists = false`, в том числе битая ссылка);
-* извлечённый текст короче **2 байт** (пустой, бинарный, одна буква);
-* любая ошибка Xapian или `CatchableError` (подавляется, индексация остальных файлов не прерывается).
+* the file is hidden with `ignoreHidden` or does not pass the size filter (`shouldSkip`);
+* the file does not exist (`fileExists = false`, including a broken link);
+* the extracted text is shorter than **2 bytes** (empty, binary, a single letter);
+* any Xapian error or `CatchableError` occurs (suppressed, indexing of other files is not interrupted).
 
-Важные следствия:
+Important consequences:
 
-* **Расширение `indexFile` не проверяет** — список `opts.extensions` работает только в функциях для каталогов. `indexFile(idx, "/tmp/data.bin")` проиндексирует `.bin`, если в нём окажется текст.
-* Если файл ранее был проиндексирован, а затем стал пустым/бинарным, `indexFile` вернёт `false` и **не удалит** устаревший документ. Удаляйте вручную (`deleteDocument`) или используйте `indexDirectoryIncremental` с `removeMissing` для исчезнувших файлов (но не для «испортившихся»).
-* Заголовок файла — его имя без расширения, заголовок из содержимого не извлекается.
-* Время — mtime в **локальном часовом поясе**; при смене пояса/перехода на летнее время строки не совпадают, и инкрементальная индексация сочтёт файлы изменёнными.
-* Фиксации нет: вызовите `commitIndex`.
+* **`indexFile` does not check the extension** — the `opts.extensions` list works only in the directory functions. `indexFile(idx, "/tmp/data.bin")` will index a `.bin` file if it turns out to contain text.
+* If a file was previously indexed and then became empty/binary, `indexFile` returns `false` and **does not delete** the stale document. Delete it manually (`deleteDocument`), or use `indexDirectoryIncremental` with `removeMissing` for files that have disappeared (but not for “spoiled” ones).
+* A file's title is its name without the extension; no title is extracted from the content.
+* The time is the mtime in the **local time zone**; when the zone changes or daylight saving time kicks in, the strings no longer match, and incremental indexing will consider the files modified.
+* There is no commit: call `commitIndex`.
 
 ```nim
 if indexFile(idx, "/home/maria/docs/протокол.md"):
   commitIndex(idx)
 else:
-  echo "Файл не проиндексирован (скрыт, пуст, бинарен или недоступен)"
+  echo "File not indexed (hidden, empty, binary or inaccessible)"
 ```
 
 ### 9.3. `indexDirectory`, `indexDirectoryProgress`, `indexStrings`
@@ -876,11 +876,11 @@ proc indexDirectoryProgress*(w: IndexWorker, dirPath: string, recursive: bool = 
 proc indexStrings*(w: IndexWorker, docs: seq[(string, string)])
 ```
 
-* Конвейер: `scanFiles` → `filterByExtension(opts.extensions)` → `indexFile` по каждому → `commit`.
-* Результат — **число успешно проиндексированных** файлов.
-* Несуществующий каталог → `0`, без ошибки. Если `dirPath` — файл, он индексируется, **только** если его расширение входит в `extensions` (в отличие от прямого `indexFile`).
-* `indexDirectoryProgress` вызывает `onProgress(i + 1, total, path)` после **каждого** файла, включая отвергнутые; `total` — число файлов после фильтрации расширений. Допускается `nil`. Исключение, брошенное в колбэке, прерывает работу **без** финального `commit` (накопленные изменения останутся незафиксированными, пока вы не вызовете `commitIndex`/`close`).
-* `indexStrings` принимает `(uri, content)`; вызывает `indexDocument` для каждой пары и делает один `commit`.
+* Pipeline: `scanFiles` → `filterByExtension(opts.extensions)` → `indexFile` for each → `commit`.
+* The result is the **number of successfully indexed** files.
+* A nonexistent directory → `0`, without an error. If `dirPath` is a file, it is indexed **only** if its extension is in `extensions` (unlike a direct `indexFile`).
+* `indexDirectoryProgress` calls `onProgress(i + 1, total, path)` after **every** file, including rejected ones; `total` is the number of files after extension filtering. `nil` is allowed. An exception thrown in the callback interrupts the work **without** the final `commit` (the accumulated changes remain uncommitted until you call `commitIndex`/`close`).
+* `indexStrings` accepts `(uri, content)`; it calls `indexDocument` for each pair and does one `commit`.
 
 ```nim
 proc report(done, total: int, path: string) =
@@ -888,7 +888,7 @@ proc report(done, total: int, path: string) =
     echo "[" & $done & "/" & $total & "] " & path
 
 let ok = indexDirectoryProgress(idx, "/home/maria/docs", true, report)
-echo "Успешно: " & $ok
+echo "Succeeded: " & $ok
 
 indexStrings(idx, @[("note://1", "Первый документ"), ("note://2", "Второй документ")])
 ```
@@ -903,42 +903,42 @@ proc indexDirectoryIncremental*(w: IndexWorker, dirPath: string,
                                ): SyncReport
 ```
 
-Алгоритм: для каждого отфильтрованного файла берётся `(mtime, size)` с диска и сравнивается с сохранёнными в документе.
+Algorithm: for each filtered file, `(mtime, size)` is taken from disk and compared with those saved in the document.
 
-| Состояние | Действие | Счётчик |
-|-----------|----------|---------|
-| документа нет, `indexFile` успешен | добавить | `added` |
-| есть, mtime и размер совпали | пропустить | `skipped` |
-| есть, отличаются, `indexFile` успешен | переиндексировать | `updated` |
-| `indexFile` вернул `false` | ничего | `failed` |
+| State | Action | Counter |
+|-------|--------|---------|
+| no document, `indexFile` succeeds | add | `added` |
+| exists, mtime and size match | skip | `skipped` |
+| exists, they differ, `indexFile` succeeds | reindex | `updated` |
+| `indexFile` returned `false` | nothing | `failed` |
 
-Затем, если `removeMissing`, удаляются документы, чьи пути **начинаются с `dirPath` + разделитель** и не вошли в текущий набор файлов. В конце — `commit`.
+Then, if `removeMissing`, documents whose paths **start with `dirPath` + separator** and are not in the current file set are deleted. At the end — `commit`.
 
-Граничные случаи (важны!):
+Edge cases (important!):
 
-* **Каталог недоступен или не существует** → набор файлов пуст → при `removeMissing = true` из индекса будут удалены **все** документы этого префикса. Перед запуском проверяйте `dirExists(dirPath)` или передавайте `removeMissing = false`, особенно для сетевых/съёмных носителей.
-* Файлы, исключённые из набора фильтрами (сузили `extensions`, добавили в `ignoreDirs`, стали скрытыми, превысили `maxFileSize`), считаются «отсутствующими» и **удаляются** из индекса.
-* Разделитель добавляется к префиксу, поэтому `/data` не затрагивает `/data2/...`. Но пути в индексе должны быть записаны **так же**, как строит обход: смешивать относительные и абсолютные корни нельзя.
-* Если `dirPath` — файл, удаление не выполняется (префикс `файл/` ничего не совпадает).
-* Файлы, которые `indexFile` стабильно отвергает (пустые, бинарные), при каждом запуске заново читаются и попадают в `failed`.
-* Совпадение проверяется по mtime с точностью до секунды и по размеру: правка в ту же секунду без изменения размера не будет замечена.
-* Операция не атомарна: единственный `commit` в конце; при аварийном завершении часть изменений может быть сброшена автоматически, часть потеряна.
-* Документы, добавленные `indexDocument` с путями внутри `dirPath` (не файлами диска), удаляются как «отсутствующие».
+* **The directory is inaccessible or does not exist** → the file set is empty → with `removeMissing = true`, **all** documents with this prefix will be deleted from the index. Before running, check `dirExists(dirPath)` or pass `removeMissing = false`, especially for network/removable media.
+* Files excluded from the set by filters (you narrowed `extensions`, added to `ignoreDirs`, they became hidden, they exceeded `maxFileSize`) are considered “missing” and are **deleted** from the index.
+* A separator is appended to the prefix, so `/data` does not affect `/data2/...`. But the paths in the index must be written **the same way** as the traversal builds them: relative and absolute roots must not be mixed.
+* If `dirPath` is a file, no deletion is performed (the prefix `file/` matches nothing).
+* Files that `indexFile` consistently rejects (empty, binary) are re-read on every run and end up in `failed`.
+* A match is checked by mtime with one-second precision and by size: an edit within the same second that does not change the size will not be noticed.
+* The operation is not atomic: there is a single `commit` at the end; on abnormal termination, some changes may have been flushed automatically and some lost.
+* Documents added by `indexDocument` with paths inside `dirPath` (not files on disk) are deleted as “missing”.
 
 ```nim
 let rep = indexDirectoryIncremental(idx, "/home/maria/docs")
-echo "Добавлено: " & $rep.added & ", обновлено: " & $rep.updated &
-     ", без изменений: " & $rep.skipped & ", удалено: " & $rep.removed &
-     ", ошибок: " & $rep.failed
+echo "Added: " & $rep.added & ", updated: " & $rep.updated &
+     ", unchanged: " & $rep.skipped & ", removed: " & $rep.removed &
+     ", errors: " & $rep.failed
 
-# Безопасный запуск для сетевого каталога:
+# A safe run for a network directory:
 if dirExists("/mnt/share/docs"):
   discard indexDirectoryIncremental(idx, "/mnt/share/docs")
 else:
-  echo "Каталог недоступен — синхронизация пропущена"
+  echo "Directory unavailable — synchronization skipped"
 ```
 
-### 9.5. Поиск и удаление документов
+### 9.5. Finding and deleting documents
 
 ```nim
 proc findDocIdByPath*(w: IndexWorker, path: string): uint64
@@ -948,29 +948,29 @@ proc getIndexedPaths*(w: IndexWorker): seq[(uint64, string)]
 proc deleteByPathPrefix*(w: IndexWorker, prefix: string): int
 ```
 
-| Функция | Поведение | Граничные случаи |
-|---------|-----------|------------------|
-| `findDocIdByPath` | `docid` по `H`-терму; `0`, если нет | видит незакоммиченное; путь должен совпадать с проиндексированным **посимвольно** |
-| `deleteDocument(path)` | удаляет и **делает `commit`**; `true`, если существовал | при массовом удалении очень медленно — используйте `deleteByPathPrefix` или `indexDirectoryIncremental` |
-| `deleteDocumentById` | удаляет по `docid`, затем `commit` | несуществующий id → `XapianCppError` |
-| `getIndexedPaths` | **сначала `commit`**, затем все `(docid, путь)` по слоту 0 | документы без пути (пустое значение слота) не возвращаются |
-| `deleteByPathPrefix` | удаляет все документы, путь которых `startsWith(prefix)`; число удалённых | см. ниже |
+| Function | Behavior | Edge cases |
+|----------|----------|------------|
+| `findDocIdByPath` | `docid` by the `H` term; `0` if none | sees uncommitted data; the path must match the indexed one **character for character** |
+| `deleteDocument(path)` | deletes and **does a `commit`**; `true` if it existed | very slow for bulk deletion — use `deleteByPathPrefix` or `indexDirectoryIncremental` |
+| `deleteDocumentById` | deletes by `docid`, then `commit` | nonexistent id → `XapianCppError` |
+| `getIndexedPaths` | **first `commit`**, then all `(docid, path)` by slot 0 | documents without a path (empty slot value) are not returned |
+| `deleteByPathPrefix` | deletes all documents whose path `startsWith(prefix)`; number deleted | see below |
 
-Предостережения для `deleteByPathPrefix`:
+Warnings for `deleteByPathPrefix`:
 
-* **Пустой префикс удаляет все документы.**
-* Префикс не учитывает границы каталогов: `/data` удалит и `/data2/...`; для каталога передавайте путь с завершающим разделителем: `"/data/"`.
-* Регистр учитывается.
+* **An empty prefix deletes all documents.**
+* The prefix does not respect directory boundaries: `/data` will also delete `/data2/...`; for a directory, pass the path with a trailing separator: `"/data/"`.
+* It is case-sensitive.
 
 ```nim
 let removed = deleteByPathPrefix(idx, "/home/maria/docs/archive/")
-echo "Удалено: " & $removed
+echo "Removed: " & $removed
 
 if deleteDocument(idx, "/home/maria/docs/old.txt"):
-  echo "Документ удалён"
+  echo "Document deleted"
 ```
 
-### 9.6. Счётчики, очистка, компактизация, проверка
+### 9.6. Counters, clearing, compaction, checking
 
 ```nim
 proc getDocCountFresh*(w: IndexWorker): uint64
@@ -980,37 +980,37 @@ proc checkIndex*(path: string, fix: bool = false): int
 proc commitIndex*(w: IndexWorker)
 ```
 
-**`getDocCountFresh`** — число документов через отдельный read-only хэндл (только закоммиченные); для in-memory читает хэндл записи.
+**`getDocCountFresh`** — the number of documents via a separate read-only handle (committed only); for in-memory it reads the write handle.
 
-**`clearIndex`** — полное пересоздание базы:
+**`clearIndex`** — complete re-creation of the database:
 
-* дисковая база: `commit`, `close`, **`removeDir(dbPath)`**, создание новой базы; in-memory: новая пустая база;
-* `TermGenerator` привязывается к новой базе, `closed = false`;
-* **деструктивно**: удаляется **весь каталог** `dbPath` со всем содержимым. Убедитесь, что в нём нет ничего, кроме базы;
-* ранее полученные `asSearchWorker` и открытые читатели (`SearchWorker`) становятся недействительными (читателю после пересоздания требуется новое открытие);
-* метаданные (`setMetadata`), синонимы и словарь орфографии удаляются вместе с базой.
+* on-disk database: `commit`, `close`, **`removeDir(dbPath)`**, creation of a new database; in-memory: a new empty database;
+* `TermGenerator` is bound to the new database, `closed = false`;
+* **destructive**: the **entire directory** `dbPath` is deleted with all its contents. Make sure it contains nothing but the database;
+* previously obtained `asSearchWorker` instances and open readers (`SearchWorker`) become invalid (a reader needs to reopen after re-creation);
+* metadata (`setMetadata`), synonyms and the spelling dictionary are deleted together with the database.
 
-**`compactIndex`** — копирует базу в новый каталог `outputPath` с оптимизацией (`Database::compact`) после `commit`.
+**`compactIndex`** — copies the database into a new directory `outputPath` with optimization (`Database::compact`) after a `commit`.
 
-* `noRenumber = true` сохраняет `docid`; по умолчанию документы перенумеровываются (подряд, без «дыр»).
-* Выходной каталог должен отличаться от исходного; если он существует, поведение определяет Xapian (возможна ошибка).
-* Исходная база не изменяется; подменять каталог нужно самостоятельно после закрытия писателя и читателей.
-* Для in-memory баз операция, вероятно, не поддерживается (ошибка Xapian).
+* `noRenumber = true` preserves `docid`s; by default the documents are renumbered (consecutively, without “holes”).
+* The output directory must differ from the source one; if it exists, the behavior is determined by Xapian (an error is possible).
+* The source database is not modified; you have to swap the directory yourself after closing the writer and the readers.
+* For in-memory databases the operation is probably not supported (Xapian error).
 
-**`checkIndex`** — статическая проверка целостности по пути (не требует воркера): возвращает число найденных проблем, `0` — порядок. `fix = true` включает `DBCHECK_FIX`, иначе — краткая проверка дерева. Проверку лучше выполнять, когда базу никто не пишет. Несуществующий путь → `XapianCppError`.
+**`checkIndex`** — a static integrity check by path (does not require a worker): returns the number of problems found, `0` — all is well. `fix = true` enables `DBCHECK_FIX`, otherwise — a brief tree check. It is better to run the check when nobody is writing to the database. A nonexistent path → `XapianCppError`.
 
 ```nim
-# Плановое обслуживание
+# Scheduled maintenance
 let problems = checkIndex("/var/lib/myindex")
 if problems == 0:
   compactIndex(idx, "/var/lib/myindex.compact", noRenumber = true)
   close(idx)
-  # затем: переместить /var/lib/myindex.compact на место /var/lib/myindex
+  # then: move /var/lib/myindex.compact into the place of /var/lib/myindex
 else:
-  echo "Найдено проблем: " & $problems
+  echo "Problems found: " & $problems
 ```
 
-### 9.7. Орфография и синонимы
+### 9.7. Spelling and synonyms
 
 ```nim
 proc addSpelling*(w: IndexWorker, word: string, freq: int = 1)
@@ -1020,16 +1020,16 @@ proc removeSynonym*(w: IndexWorker, term: string, synonym: string)
 proc clearSynonyms*(w: IndexWorker, term: string)
 ```
 
-* Словарь орфографии пополняется автоматически при индексации дисковой базы (`TERMGEN_SPELLING`); `addSpelling` добавляет слова вручную (специальные термины).
-* Синонимы хранятся в базе и читаются `getSynonyms` / `iterateSynonymKeys`, но **штатные режимы поиска их не применяют** (флаги `FLAG_SYNONYM`/`FLAG_AUTO_SYNONYMS` не включены). Для расширения запроса синонимами делайте это в своём коде (пример ниже).
-* In-memory база не поддерживает словарь орфографии и синонимы (ошибка Xapian или пустой результат).
-* Термы синонимов указываются в индексной форме (основа в нижнем регистре).
+* The spelling dictionary is populated automatically when indexing an on-disk database (`TERMGEN_SPELLING`); `addSpelling` adds words manually (special terms).
+* Synonyms are stored in the database and read by `getSynonyms` / `iterateSynonymKeys`, but **the standard search modes do not apply them** (the `FLAG_SYNONYM`/`FLAG_AUTO_SYNONYMS` flags are not enabled). To expand a query with synonyms, do it in your own code (example below).
+* An in-memory database does not support the spelling dictionary or synonyms (Xapian error or empty result).
+* Synonym terms are specified in index form (lowercase stem).
 
 ```nim
 addSynonym(idx, "стройплощадка", "объект")
 commitIndex(idx)
 
-# Ручное расширение запроса синонимами:
+# Manual query expansion with synonyms:
 discard reopen(sw)
 var parts = @["стройплощадка"]
 for syn in getSynonyms(sw, "стройплощадка"):
@@ -1037,49 +1037,49 @@ for syn in getSynonyms(sw, "стройплощадка"):
 let (res, _) = search(sw, join(parts, " OR "), smBoolean)
 ```
 
-(Для `join` нужен `import strutils`.)
+(`join` requires `import strutils`.)
 
 ---
 
-## 10. Построение запросов и синтаксис
+## 10. Query Construction and Syntax
 
-### 10.1. Разбор текста: `analyzeText` (внутренняя)
+### 10.1. Text parsing: `analyzeText` (internal)
 
-Режимы `smExact`, `smPhrase`, `smNear` (и расчёт снипетов) используют одну процедуру: текст разбирается **тем же `TermGenerator`**, каким индексируется документ (границы слов, регистр, стемминг `STEM_ALL`); термы выстраиваются по позициям.
+The `smExact`, `smPhrase`, `smNear` modes (and snippet calculation) use a single procedure: the text is parsed by **the same `TermGenerator`** that indexes a document (word boundaries, case, `STEM_ALL` stemming); the terms are arranged by positions.
 
-Следствия:
+Consequences:
 
-* Пунктуация не мешает: «кошки, собаки» → термы `кошк`, `собак` (прежняя реализация делила по пробелам и искала `кошки,`).
-* Регистр не важен (`КОШКИ` = `кошки`).
-* Повторы сохраняются: «кот кот» даёт два терма (для фразы это два слова подряд).
-* Стоп-слова **не удаляются**: предлоги и союзы участвуют в `smExact` как обязательные (`AND`) и в фразах.
-* Для текста без слов (`""`, `"!!!"`, `"  "`) получается пустой запрос → **пустая выдача**.
-* Латинские слова при русском стеммере не стеммируются (см. 7.1).
+* Punctuation does not interfere: “кошки, собаки” → terms `кошк`, `собак` (the previous implementation split on spaces and searched for `кошки,`).
+* Case does not matter (`КОШКИ` = `кошки`).
+* Repetitions are preserved: “кот кот” gives two terms (for a phrase these are two consecutive words).
+* Stop words are **not removed**: prepositions and conjunctions participate in `smExact` as mandatory (`AND`) and in phrases.
+* For text without words (`""`, `"!!!"`, `"  "`) an empty query results → **empty results**.
+* Latin-script words are not stemmed with the Russian stemmer (see 7.1).
 
-### 10.2. Режимы
+### 10.2. Modes
 
 #### `smExact`
 
-Все слова запроса должны присутствовать в документе (в заголовке или тексте, в любом порядке и месте). Один терм — одиночный запрос, несколько — `AND`.
+All words of the query must be present in the document (in the title or the text, in any order and place). One term — a single query, several — `AND`.
 
 ```nim
-let (res, _) = search(sw, "охрана труда")          # документы, где есть оба слова
+let (res, _) = search(sw, "охрана труда")          # documents that contain both words
 ```
 
 #### `smPhrase`
 
-Слова подряд и в заданном порядке; окно равно числу слов. Требует позиций (`indexPositions = true`). Для одного слова эквивалентен `smExact`.
+Words consecutive and in the given order; the window equals the number of words. Requires positions (`indexPositions = true`). For a single word it is equivalent to `smExact`.
 
 ```nim
 let (res, _) = search(sw, "охрана труда", smPhrase)
-# найдёт «...по охране труда...», но не «труда охраны» и не «охрана, а затем труд»
+# finds “...по охране труда...”, but not “труда охраны” and not “охрана, а затем труд”
 ```
 
-Граничные случаи: фраза не пересекает границу «заголовок/тело» (разрыв 100 позиций); стоп-слова внутри фразы обязательны (`"охрана и труда"` не найдёт «охрана труда»); в базе без позиций выдача **всегда пуста** (ошибки нет).
+Edge cases: a phrase does not cross the title/body boundary (a gap of 100 positions); stop words inside a phrase are mandatory (`"охрана и труда"` will not find “охрана труда”); in a database without positions the results are **always empty** (no error).
 
 #### `smNear`
 
-Слова в пределах окна `max(10, число слов + 5)` позиций, порядок не важен. Позиции обязательны. Для одного слова — как `smExact`.
+Words within a window of `max(10, number of words + 5)` positions, order irrelevant. Positions are mandatory. For a single word — like `smExact`.
 
 ```nim
 let (res, _) = search(sw, "охрана труда стройплощадка", smNear)
@@ -1087,36 +1087,36 @@ let (res, _) = search(sw, "охрана труда стройплощадка", 
 
 #### `smBoolean`
 
-Разбор `QueryParser` с флагами `FLAG_BOOLEAN | FLAG_BOOLEAN_ANY_CASE | FLAG_LOVEHATE | FLAG_PHRASE | FLAG_WILDCARD`. Оператор по умолчанию между словами — `AND`.
+Parsing by `QueryParser` with flags `FLAG_BOOLEAN | FLAG_BOOLEAN_ANY_CASE | FLAG_LOVEHATE | FLAG_PHRASE | FLAG_WILDCARD`. The default operator between words is `AND`.
 
-| Конструкция | Значение | Пример |
-|-------------|----------|--------|
+| Construct | Meaning | Example |
+|-----------|---------|---------|
 | `a b` | `a AND b` | `охрана труда` |
-| `a AND b`, `a and b` | И (регистр оператора не важен) | `охрана AND труда` |
-| `a OR b` | ИЛИ | `кошки OR собаки` |
-| `a NOT b` | а, но не b | `труд NOT охрана` |
-| `a XOR b` | либо одно, либо другое | |
-| `a NEAR b`, `a ADJ b` | рядом / подряд | `охрана NEAR труда` |
-| `+a -b` | обязательно a, исключить b | `+охрана -отчёт` |
-| `"фраза из слов"` | точная фраза (нужны позиции) | `"охрана труда"` |
-| `слов*` | подстановка по **термам индекса** | `библиот*` |
-| `( ... )` | группировка | `(кошки OR собаки) AND дом` |
-| `title:слово` | поиск в заголовке | `title:протокол` |
-| `ext:txt` / `type:txt` | расширение (регистр и точка не важны) | `ext:md` |
-| `lang:russian` | метка языка (точное значение, регистр важен) | |
-| `path:/точный/путь` | точный путь; пробелы — в кавычках | `path:"/home/maria/мои документы/a.txt"` |
+| `a AND b`, `a and b` | AND (operator case does not matter) | `охрана AND труда` |
+| `a OR b` | OR | `кошки OR собаки` |
+| `a NOT b` | a, but not b | `труд NOT охрана` |
+| `a XOR b` | either one or the other | |
+| `a NEAR b`, `a ADJ b` | close / consecutive | `охрана NEAR труда` |
+| `+a -b` | require a, exclude b | `+охрана -отчёт` |
+| `"phrase of words"` | exact phrase (positions needed) | `"охрана труда"` |
+| `wor*` | wildcard over **index terms** | `библиот*` |
+| `( ... )` | grouping | `(кошки OR собаки) AND дом` |
+| `title:word` | search in the title | `title:протокол` |
+| `ext:txt` / `type:txt` | extension (case and dot do not matter) | `ext:md` |
+| `lang:russian` | language label (exact value, case matters) | |
+| `path:/exact/path` | exact path; spaces — in quotes | `path:"/home/maria/мои документы/a.txt"` |
 
-Граничные случаи `smBoolean`:
+`smBoolean` edge cases:
 
-* **Слова `and`, `or`, `not`, `xor`, `near`, `adj` в любом регистре — операторы.** Английский запрос «to be or not to be» будет разобран как выражение и, вероятно, даст ошибку или неожиданный результат. Для обычного текста используйте `smExact`.
-* Оператор «висит» (`кошки AND`, `OR собаки`) → `XapianCppError` (`QueryParserError`). Если запрос вводит пользователь — оборачивайте вызов в `try`.
-* Запрос из одних исключений (`-слово`) не поддерживается (`FLAG_PURE_NOT` не включён).
-* Названия полей — строчные (`title:`); `TITLE:` не распознаётся как поле и превращается в обычные слова (исключение — `ext:`/`type:`, которые модуль нормализует сам).
-* Значение булева поля (`path:`, `lang:`, `ext:`) не стеммируется и не приводится к нижнему регистру (кроме нормализации расширения).
-* Подстановка `слов*` сопоставляется с **основами** в индексе: `книги*` ничего не найдёт, если в индексе основа `книг` — задавайте префикс не длиннее основы (`кни*`, `книг*`).
-* Булевы поля работают как фильтры: вес не вносят.
-* `normalizeFieldValues` разбирает запрос по **одиночному пробелу**; поле, написанное после табуляции или перевода строки, не получит нормализации расширения.
-* Пустой запрос — пустая выдача.
+* **The words `and`, `or`, `not`, `xor`, `near`, `adj` in any case are operators.** The English query “to be or not to be” will be parsed as an expression and will probably produce an error or an unexpected result. For ordinary text use `smExact`.
+* A “dangling” operator (`кошки AND`, `OR собаки`) → `XapianCppError` (`QueryParserError`). If the query is entered by a user, wrap the call in `try`.
+* A query consisting only of exclusions (`-word`) is not supported (`FLAG_PURE_NOT` is not enabled).
+* Field names are lowercase (`title:`); `TITLE:` is not recognized as a field and turns into ordinary words (the exception is `ext:`/`type:`, which the module normalizes itself).
+* The value of a boolean field (`path:`, `lang:`, `ext:`) is not stemmed or lowercased (apart from extension normalization).
+* The wildcard `wor*` is matched against the **stems** in the index: `книги*` finds nothing if the index holds the stem `книг` — give a prefix no longer than the stem (`кни*`, `книг*`).
+* Boolean fields work as filters: they contribute no weight.
+* `normalizeFieldValues` splits the query on a **single space**; a field written after a tab or a line break does not get extension normalization.
+* Empty query — empty results.
 
 ```nim
 let (r1, _) = search(sw, "title:протокол AND ext:md", smBoolean)
@@ -1126,14 +1126,14 @@ let (r3, _) = search(sw, "path:\"/home/maria/docs/протокол №1.md\"", s
 
 #### `smFuzzy`
 
-`QueryParser` с `FLAG_PARTIAL | FLAG_WILDCARD | FLAG_SPELLING_CORRECTION`; оператор по умолчанию `AND`.
+`QueryParser` with `FLAG_PARTIAL | FLAG_WILDCARD | FLAG_SPELLING_CORRECTION`; the default operator is `AND`.
 
-* Последнее слово трактуется как **префикс** (пригодно для «поиска по мере набора»): запрос `охран тру` найдёт «охрана труда».
-* Подстановка `*` допустима.
-* `FLAG_SPELLING_CORRECTION` сам запрос **не изменяет**: Xapian лишь вычисляет исправленную строку. Исправление для пользователя поставляет `SearchStats.correctedQuery` (по отдельному словарному проходу).
-* Булевы операторы не включены: `OR` будет обычным словом.
+* The last word is treated as a **prefix** (suitable for “search as you type”): the query `охран тру` finds “охрана труда”.
+* The `*` wildcard is allowed.
+* `FLAG_SPELLING_CORRECTION` **does not change** the query itself: Xapian merely computes a corrected string. The correction for the user is supplied by `SearchStats.correctedQuery` (via a separate dictionary pass).
+* Boolean operators are not enabled: `OR` will be an ordinary word.
 
-### 10.3. Конструкторы запросов
+### 10.3. Query constructors
 
 ```nim
 proc buildFieldQuery*(qp: var XapianQueryParser, field, value: string): XapianQuery
@@ -1150,23 +1150,23 @@ proc filterQuery*(main, filter: XapianQuery): XapianQuery
 proc parseQueryString*(w: SearchWorker, raw: string, mode: SearchMode = smBoolean): XapianQuery
 ```
 
-* `buildFieldQuery(qp, "title", "протокол")` разбирает `field:value` с `FLAG_DEFAULT` (`BOOLEAN | PHRASE | LOVEHATE`). Значение с пробелами нужно заключать в кавычки (`"\"охрана труда\""`), иначе в поле попадёт только первое слово, остальное станет обычными словами. Неизвестное поле превращается в обычные слова `поле` и `значение`.
-* `buildValueRangeQuery` — диапазон значений слота, **обе границы включительно**, сравнение побайтовое. Для дат и путей границы — строки; для размеров — результат `sortableSerialise` (используйте `buildSizeRangeQuery`).
-* `buildDateRangeQuery(after, before)` — строки формата `yyyyMMddHHmmss`; из аргументов берутся **только цифры**, остальное выбрасывается, затем нижняя граница дополняется нулями, верхняя — девятками до 14 знаков (длиннее 14 — обрезается):
+* `buildFieldQuery(qp, "title", "протокол")` parses `field:value` with `FLAG_DEFAULT` (`BOOLEAN | PHRASE | LOVEHATE`). A value containing spaces must be enclosed in quotes (`"\"охрана труда\""`), otherwise only the first word goes into the field and the rest become ordinary words. An unknown field turns into the ordinary words `field` and `value`.
+* `buildValueRangeQuery` — a range of slot values, **both bounds inclusive**, byte-by-byte comparison. For dates and paths the bounds are strings; for sizes — the result of `sortableSerialise` (use `buildSizeRangeQuery`).
+* `buildDateRangeQuery(after, before)` — strings in `yyyyMMddHHmmss` format; **only digits** are taken from the arguments, everything else is thrown out, then the lower bound is padded with zeros and the upper one with nines to 14 characters (longer than 14 is truncated):
 
-| Вызов | Нижняя | Верхняя |
-|-------|--------|---------|
-| `("2024", "2024")` | `20240000000000` | `20249999999999` (весь 2024; 2025 не входит) |
-| `("2024-05", "2024-05")` | `20240500000000` | `20240599999999` (весь май) |
-| `("2024-05-01", "2024-05-01")` | `20240501000000` | `20240501999999` (весь день) |
-| `("", "")` | `00000000000000` | `99999999999999` (всё, где задан mtime) |
-| `("abc", "")` | как пустая строка | |
+| Call | Lower | Upper |
+|------|-------|-------|
+| `("2024", "2024")` | `20240000000000` | `20249999999999` (all of 2024; 2025 is not included) |
+| `("2024-05", "2024-05")` | `20240500000000` | `20240599999999` (all of May) |
+| `("2024-05-01", "2024-05-01")` | `20240501000000` | `20240501999999` (the whole day) |
+| `("", "")` | `00000000000000` | `99999999999999` (everything that has an mtime set) |
+| `("abc", "")` | like an empty string | |
 
-  Если `after > before` — пустая выдача. Время — локальное.
-* `buildSizeRangeQuery(min, max)` — включительно; `min > max` — пусто.
-* `buildExtensionQuery(ext)` — терм `E` + нормализованное расширение (см. 12.4).
-* `andQuery`, `orQuery`, `andNotQuery`, `filterQuery` — комбинаторы. `filterQuery(main, f)` — `f` отбирает документы, но **не влияет** на вес.
-* `parseQueryString(sw, raw, mode)` — построить `XapianQuery` из строки (по умолчанию `smBoolean`); затем его можно комбинировать и выполнять через `searchQuery`.
+  If `after > before` — empty results. The time is local.
+* `buildSizeRangeQuery(min, max)` — inclusive; `min > max` — empty.
+* `buildExtensionQuery(ext)` — the term `E` + the normalized extension (see 12.4).
+* `andQuery`, `orQuery`, `andNotQuery`, `filterQuery` — combinators. `filterQuery(main, f)` — `f` selects documents but **does not affect** the weight.
+* `parseQueryString(sw, raw, mode)` — builds a `XapianQuery` from a string (`smBoolean` by default); it can then be combined and executed via `searchQuery`.
 
 ```nim
 import libXapian, docsWorker
@@ -1181,13 +1181,13 @@ var stem = sw.stem
 let (res, stats) = searchQuery(sw.db, q, stem, 0, 20)
 ```
 
-(Блок `let` из нескольких объявлений — по принятому оформлению; `sw.stem` копируется в переменную, потому что `searchQuery` принимает `var`-параметр.)
+(A `let` block of several declarations follows the adopted style; `sw.stem` is copied into a variable because `searchQuery` takes a `var` parameter.)
 
 ---
 
-## 11. Выполнение поиска
+## 11. Running a Search
 
-### 11.1. `searchQuery` — низкоуровневый поиск
+### 11.1. `searchQuery` — low-level search
 
 ```nim
 proc searchQuery*(db: XapianDatabase, query: XapianQuery, stem: var XapianStem,
@@ -1199,19 +1199,19 @@ proc searchQuery*(db: XapianDatabase, query: XapianQuery, stem: var XapianStem,
                   snippetQuery: string = ""): (seq[SearchResult], SearchStats)
 ```
 
-| Параметр | Описание и граничные случаи |
-|----------|-----------------------------|
-| `first` | смещение окна (с нуля). Если `first` ≥ числа совпадений — пустой список, статистика всё равно заполнена |
-| `maxItems` | размер окна и предел `collectResults`; `≤ 0` приведёт к пустому окну — пользуйтесь функциями `search*`, где `limit ≤ 0` заменяется на `maxResults` |
-| `checkAtLeast` | минимум проверяемых совпадений; фактически `max(checkAtLeast, maxItems × 3)`. Чем больше, тем точнее `totalLower/Estimated/Upper`; чтобы получить **точное** число совпадений, передайте заведомо большое значение |
-| `sortMode` | см. 5.2; `sortSlot` в текущей реализации не используется |
-| `scheme` | вес; по умолчанию `wsBM25` независимо от опций воркера |
-| `useNativeSnippet`, `snippetLength` | нативные снипеты (см. 15.2) |
-| `withTerms` | заполнить `matchingTerms` |
-| `geoKeyMaker` | нужен для `smGeoProximity` |
-| `snippetQuery` | основы слов запроса для выбора фрагмента снипета и подсветки |
+| Parameter | Description and edge cases |
+|-----------|----------------------------|
+| `first` | window offset (zero-based). If `first` ≥ the number of matches — an empty list, the statistics are still filled in |
+| `maxItems` | window size and the limit of `collectResults`; `≤ 0` leads to an empty window — use the `search*` functions, where `limit ≤ 0` is replaced by `maxResults` |
+| `checkAtLeast` | minimum number of matches checked; effectively `max(checkAtLeast, maxItems × 3)`. The larger it is, the more accurate `totalLower/Estimated/Upper`; to get the **exact** number of matches, pass a deliberately large value |
+| `sortMode` | see 5.2; `sortSlot` is not used in the current implementation |
+| `scheme` | weighting; `wsBM25` by default regardless of the worker's options |
+| `useNativeSnippet`, `snippetLength` | native snippets (see 15.2) |
+| `withTerms` | fill in `matchingTerms` |
+| `geoKeyMaker` | needed for `smGeoProximity` |
+| `snippetQuery` | stems of the query words for choosing the snippet fragment and highlighting |
 
-Если `useNativeSnippet` и задан `snippetQuery`, в запрос добавляются `Z`-термы (`"Z" & основа`): в индексе их нет, ни на вес, ни на выдачу они не влияют, но Xapian видит их среди термов запроса и подсвечивает все формы слова.
+If `useNativeSnippet` is on and `snippetQuery` is given, `Z` terms (`"Z" & stem`) are added to the query: they are not in the index and affect neither the weight nor the results, but Xapian sees them among the query terms and highlights all forms of the word.
 
 ### 11.2. `search`
 
@@ -1219,51 +1219,51 @@ proc searchQuery*(db: XapianDatabase, query: XapianQuery, stem: var XapianStem,
 proc search*(w: SearchWorker, queryStr: string, mode: SearchMode = smExact,
              first: int = 0, limit: int = -1, sortMode: SortMode = smRelevance,
              withTerms: bool = false): (seq[SearchResult], SearchStats)
-proc search*(w: IndexWorker, ...)   # те же параметры
+proc search*(w: IndexWorker, ...)   # same parameters
 ```
 
-Что делает:
+What it does:
 
-1. `lim = limit` если `limit > 0`, иначе `opts.maxResults` (значение `0` или отрицательное — «по умолчанию»; запросить ноль результатов нельзя).
-2. Строит запрос по режиму, применяет `opts.weightScheme`, нативный снипет по `opts`.
-3. Вычисляет `snippetTerms` — основы слов запроса для снипета.
-4. Для режимов, кроме `smBoolean`, заполняет `stats.correctedQuery`.
+1. `lim = limit` if `limit > 0`, otherwise `opts.maxResults` (a value of `0` or negative means “default”; you cannot request zero results).
+2. Builds the query according to the mode, applies `opts.weightScheme`, native snippet per `opts`.
+3. Computes `snippetTerms` — the stems of the query words for the snippet.
+4. For modes other than `smBoolean`, fills in `stats.correctedQuery`.
 
-Особенности `search(IndexWorker)`:
+Specifics of `search(IndexWorker)`:
 
-* для дисковой базы **на каждый вызов** открывается новый read-only хэндл и закрывается по завершении — видны только **закоммиченные** документы, а накладные расходы заметны при частых запросах. Для горячего пути используйте отдельный `SearchWorker` (и `reopen`) либо `asSearchWorker`;
-* для in-memory базы используется `w.db` напрямую.
+* for an on-disk database, a new read-only handle is opened **on every call** and closed upon completion — only **committed** documents are visible, and the overhead is noticeable with frequent queries. For a hot path use a separate `SearchWorker` (and `reopen`) or `asSearchWorker`;
+* for an in-memory database, `w.db` is used directly.
 
-Пагинация:
+Pagination:
 
 ```nim
 proc page(sw: SearchWorker, q: string, pageNo, perPage: int) =
   let
     first = (pageNo - 1) * perPage
     (res, st) = search(sw, q, smExact, first = first, limit = perPage)
-  echo "Страница " & $pageNo & ", ориентировочно найдено: " & $st.totalEstimated
+  echo "Page " & $pageNo & ", approximately found: " & $st.totalEstimated
   for r in res:
-    echo $(r.rank + 1) & ". " & r.path        # rank абсолютный: на 3-й странице начнётся с 41
+    echo $(r.rank + 1) & ". " & r.path        # rank is absolute: page 3 starts at 41
 ```
 
-Граничные случаи:
+Edge cases:
 
-* `totalEstimated` — оценка; для точной общей суммы пользуйтесь `searchQuery` с большим `checkAtLeast`.
-* `queryTimeMs` — процессорное время, а не календарное.
-* Исправленный запрос: слова приводятся к нижнему регистру, операторы и знаки препинания теряются; «исправление» применяется к каждому слову отдельно и может заменить верное, но редкое слово на похожее частое.
-* При `withTerms = true` в `matchingTerms` лежат основы, а не слова из документа.
+* `totalEstimated` is an estimate; for an exact total use `searchQuery` with a large `checkAtLeast`.
+* `queryTimeMs` is CPU time, not wall-clock time.
+* Corrected query: words are lowercased, operators and punctuation are lost; the “correction” is applied to each word separately and may replace a correct but rare word with a similar frequent one.
+* With `withTerms = true`, `matchingTerms` contains stems, not words from the document.
 
 ```nim
 let (res, stats) = search(sw, "охрна труда", smExact, withTerms = true)
 if len(res) == 0 and len(stats.correctedQuery) > 0:
-  echo "Возможно, вы искали: " & stats.correctedQuery      # «охрана труда»
+  echo "Did you mean: " & stats.correctedQuery      # “охрана труда”
 ```
 
 ---
 
-## 12. Специализированные поиски
+## 12. Specialized Searches
 
-Общие замечания: функции работают только на `SearchWorker`; используют `opts.maxResults` (если есть `limit` — его); **всегда** применяют `wsBM25` и ручные снипеты (без подсветки по запросу: фрагмент берётся с начала текста); не заполняют `correctedQuery`; не принимают `first` (только первое окно).
+General notes: the functions work only on a `SearchWorker`; they use `opts.maxResults` (or `limit`, where present); they **always** apply `wsBM25` and manual snippets (without query highlighting: the fragment is taken from the beginning of the text); they do not fill in `correctedQuery`; they do not accept `first` (first window only).
 
 ### 12.1. `searchByField`
 
@@ -1271,11 +1271,11 @@ if len(res) == 0 and len(stats.correctedQuery) > 0:
 proc searchByField*(w: SearchWorker, field, value: string, limit: int = -1)
 ```
 
-Эквивалент запроса `field:value` через `FLAG_DEFAULT`. Поля: `title`, `path`, `ext`, `type`, `lang`.
+Equivalent to the query `field:value` via `FLAG_DEFAULT`. Fields: `title`, `path`, `ext`, `type`, `lang`.
 
 ```nim
 let (res, _) = searchByField(sw, "title", "протокол")
-let (res2, _) = searchByField(sw, "title", "\"совещание подрядчиков\"")   # значение с пробелом — в кавычках
+let (res2, _) = searchByField(sw, "title", "\"совещание подрядчиков\"")   # a value with a space goes in quotes
 ```
 
 ### 12.2. `searchByPath`
@@ -1284,14 +1284,14 @@ let (res2, _) = searchByField(sw, "title", "\"совещание подрядч�
 proc searchByPath*(w: SearchWorker, pathPattern: string)
 ```
 
-Документы, чей путь **начинается** с `pathPattern` (диапазон `[pathPattern, pathPattern & "\xFF"]` по `SLOT_PATH`; байт `0xFF` не встречается в UTF-8). Работает для любых символов и длины пути; порядок результатов не определён (запрос булев); окно — `opts.maxResults`, листать нельзя.
+Documents whose path **starts** with `pathPattern` (the range `[pathPattern, pathPattern & "\xFF"]` over `SLOT_PATH`; the byte `0xFF` does not occur in UTF-8). Works for any characters and any path length; the order of results is undefined (the query is boolean); the window is `opts.maxResults`, paging is not possible.
 
-* Пустой шаблон — все документы.
-* Шаблон — просто префикс строки, не маска и не регулярное выражение: `/data` захватит и `/data2/...`; для каталога указывайте `"/data/"`.
+* An empty pattern — all documents.
+* The pattern is simply a string prefix, not a mask or a regular expression: `/data` will also capture `/data2/...`; for a directory, specify `"/data/"`.
 
 ```nim
 let (res, st) = searchByPath(sw, "/home/maria/docs/2026/")
-echo "В каталоге 2026 найдено: " & $st.totalEstimated
+echo "Found in the 2026 directory: " & $st.totalEstimated
 ```
 
 ### 12.3. `searchByLang`
@@ -1300,7 +1300,7 @@ echo "В каталоге 2026 найдено: " & $st.totalEstimated
 proc searchByLang*(w: SearchWorker, lang: string, limit: int = -1)
 ```
 
-Документы с меткой `lang` (терм `L<lang>`, регистр важен). Метка по умолчанию — `stemLang` на момент индексации (`"russian"`).
+Documents with the label `lang` (term `L<lang>`, case matters). The default label is `stemLang` at the time of indexing (`"russian"`).
 
 ### 12.4. `searchByExtension`
 
@@ -1308,7 +1308,7 @@ proc searchByLang*(w: SearchWorker, lang: string, limit: int = -1)
 proc searchByExtension*(w: SearchWorker, ext: string, limit: int = -1)
 ```
 
-Расширение нормализуется: `"txt"`, `".txt"`, `"TXT"`, `".TXT"` → `.txt`. Пустая строка → терм `E` — **документы без расширения**.
+The extension is normalized: `"txt"`, `".txt"`, `"TXT"`, `".TXT"` → `.txt`. An empty string → term `E` — **documents without an extension**.
 
 ### 12.5. `searchByDateRange`, `searchBySize`
 
@@ -1317,14 +1317,14 @@ proc searchByDateRange*(w: SearchWorker, after, before: string)
 proc searchBySize*(w: SearchWorker, minBytes, maxBytes: int64)
 ```
 
-Формат дат и дополнение коротких форм — см. 10.3. Все диапазоны включительны.
+For the date format and the padding of short forms, see 10.3. All ranges are inclusive.
 
 ```nim
-let (inMay, _)  = searchByDateRange(sw, "2026-05", "2026-05")        # весь май 2026
-let (big, _)    = searchBySize(sw, 1_000_000, high(int64))          # крупнее 1 МБ
+let (inMay, _)  = searchByDateRange(sw, "2026-05", "2026-05")        # all of May 2026
+let (big, _)    = searchBySize(sw, 1_000_000, high(int64))          # larger than 1 MB
 ```
 
-Граничные случаи: размер документа — размер **файла** (или длина строки для `indexDocument`); нулевые и отрицательные границы допустимы; диапазон по дате охватывает только документы, у которых задан mtime.
+Edge cases: a document's size is the size of the **file** (or the string length for `indexDocument`); zero and negative bounds are allowed; a date range covers only documents that have an mtime set.
 
 ### 12.6. `searchCombined`
 
@@ -1334,10 +1334,10 @@ proc searchCombined*(w: SearchWorker, textQuery: string, ext: string = "",
                      mode: SearchMode = smExact, limit: int = -1)
 ```
 
-Текстовый запрос в заданном режиме + необязательные фильтры (`filterQuery`: на вес не влияют).
+A text query in the given mode + optional filters (`filterQuery`: they do not affect the weight).
 
-* Если задан только `dateAfter` — верхняя граница `99991231235959`; если только `dateBefore` — нижняя `00000000000000`.
-* **Пустой `textQuery`** даёт пустой подзапрос: не рассчитывайте, что вернутся «все документы по фильтрам». Для чистых фильтров используйте `searchByExtension`, `searchByDateRange` или комбинируйте конструкторы из 10.3 через `searchQuery`.
+* If only `dateAfter` is given, the upper bound is `99991231235959`; if only `dateBefore`, the lower one is `00000000000000`.
+* An **empty `textQuery`** yields an empty subquery: do not expect “all documents matching the filters” to be returned. For pure filtering use `searchByExtension`, `searchByDateRange`, or combine the constructors from 10.3 via `searchQuery`.
 
 ```nim
 let (res, st) = searchCombined(sw, "протокол совещания", ext = "md",
@@ -1346,9 +1346,9 @@ let (res, st) = searchCombined(sw, "протокол совещания", ext = 
 
 ---
 
-## 13. Документы, термы, подсказки, расширение запроса
+## 13. Documents, Terms, Suggestions, Query Expansion
 
-### 13.1. Чтение документов
+### 13.1. Reading documents
 
 ```nim
 proc getDocument*(w: SearchWorker, docId: uint64): Option[SearchResult]
@@ -1356,21 +1356,21 @@ proc getDocumentByPath*(w: SearchWorker, path: string): Option[SearchResult]
 proc getDocumentData*(w: SearchWorker, docId: uint64): string
 ```
 
-* `getDocument` возвращает `some` с заполненными `path`, `title`, `modified`, `lang`, `fileType`, `fileSize`; в `snippet` кладётся **весь сохранённый текст** (до 64 КиБ) — это не снипет. `score`, `percent`, `rank` равны нулю. Несуществующий `docId` или любая ошибка → `none`.
-* `getDocumentByPath` ищет по `H`-терму и вызывает `getDocument`; нет документа → `none`.
-* `getDocumentData` — сохранённый текст или `""`.
-* Сохранённый текст — **извлечённый**, а не оригинальный: для HTML — без тегов, для JSON — только строки, для windows-1251 — уже в UTF-8.
+* `getDocument` returns `some` with `path`, `title`, `modified`, `lang`, `fileType`, `fileSize` filled in; `snippet` receives the **whole saved text** (up to 64 KiB) — it is not a snippet. `score`, `percent`, `rank` are zero. A nonexistent `docId` or any error → `none`.
+* `getDocumentByPath` searches by the `H` term and calls `getDocument`; no document → `none`.
+* `getDocumentData` — the saved text or `""`.
+* The saved text is the **extracted** one, not the original: for HTML — without tags, for JSON — strings only, for windows-1251 — already in UTF-8.
 
 ```nim
 let doc = getDocumentByPath(sw, "/home/maria/docs/протокол.md")
 if isSome(doc):
   let d = get(doc)
-  echo d.title & " (" & $d.fileSize & " байт, изм. " & d.modified & ")"
+  echo d.title & " (" & $d.fileSize & " bytes, modified " & d.modified & ")"
 else:
-  echo "Документ не найден"
+  echo "Document not found"
 ```
 
-### 13.2. Термы
+### 13.2. Terms
 
 ```nim
 proc getAllTerms*(w: SearchWorker, prefix: string = ""): seq[string]
@@ -1379,9 +1379,9 @@ proc getDocumentUniqueTermCount*(w: SearchWorker, docId: uint64): uint64
 proc getDocumentLength*(w: SearchWorker, docId: uint64): uint64
 ```
 
-* `getAllTerms` без префикса возвращает **весь** словарь, включая служебные термы (`H…`, `P…`, `E…`, `L…`, `S…`) — на больших базах это очень много; всегда ограничивайте `prefix`. `getAllTerms(sw, "E")` — все расширения, `getAllTerms(sw, "L")` — все языки.
-* `getDocumentTerms` — термы конкретного документа (включая служебные); несуществующий `docId` → `XapianCppError`.
-* `getDocumentUniqueTermCount` — число уникальных термов; `getDocumentLength` — сумма `wdf` (включая усиление заголовка ×10 и ×2).
+* `getAllTerms` without a prefix returns the **entire** vocabulary, including internal terms (`H…`, `P…`, `E…`, `L…`, `S…`) — on large databases this is a great deal; always restrict `prefix`. `getAllTerms(sw, "E")` — all extensions, `getAllTerms(sw, "L")` — all languages.
+* `getDocumentTerms` — the terms of a specific document (including internal ones); a nonexistent `docId` → `XapianCppError`.
+* `getDocumentUniqueTermCount` — the number of unique terms; `getDocumentLength` — the sum of `wdf` (including the title boost of ×10 and ×2).
 
 ### 13.3. `autocomplete`
 
@@ -1389,19 +1389,19 @@ proc getDocumentLength*(w: SearchWorker, docId: uint64): uint64
 proc autocomplete*(w: SearchWorker, prefix: string, limit: int = 10): seq[string]
 ```
 
-Термы индекса, начинающиеся с `prefix` (в нижнем регистре, по алфавиту), без служебных префиксов (они начинаются с заглавных букв).
+Index terms beginning with `prefix` (lowercase, in alphabetical order), without internal prefixes (those begin with capital letters).
 
-Граничные случаи:
+Edge cases:
 
-* Результаты — **основы**, а не словоформы: `кни` → `книг`, но `книги` не вернёт ничего (префикс длиннее основы).
-* Пустой префикс → пустой список; `limit ≤ 0` → пустой список.
-* Подсказывает по всей базе, без учёта фильтров.
+* The results are **stems**, not word forms: `кни` → `книг`, but `книги` returns nothing (the prefix is longer than the stem).
+* Empty prefix → empty list; `limit ≤ 0` → empty list.
+* Suggests across the whole database, without regard to filters.
 
 ```nim
-echo autocomplete(sw, "охр", 5)       # @["охран", "охотник", ...] (зависит от корпуса)
+echo autocomplete(sw, "охр", 5)       # @["охран", "охотник", ...] (depends on the corpus)
 ```
 
-### 13.4. Совпавшие термы, обратная связь, расширение
+### 13.4. Matching terms, relevance feedback, expansion
 
 ```nim
 proc getMatchingTerms*(w: SearchWorker, query: XapianQuery, docId: uint64): seq[string]
@@ -1414,17 +1414,17 @@ proc getMSetTermInfo*(w: SearchWorker, queryStr: string, mode: SearchMode = smEx
                      ): Table[string, tuple[freq: uint64, weight: float]]
 ```
 
-* `getMatchingTerms` — термы запроса, присутствующие в документе (предварительно выполняется поиск; нужна таблица termlist, несовместимо с `DB_NO_TERMLIST`).
-* `expandQuery` — термы из `ESet` (псевдорелевантная обратная связь) по набору «релевантных» документов; служебные термы (начинающиеся с `P E L T H S`) отфильтрованы. Пустой набор документов даёт пустой или близкий к пустому результат.
-* `searchWithExpansion` — два прохода: первые `firstPassLimit` результатов считаются релевантными; из них берутся до 5 термов-расширителей; итоговый запрос — `OR` исходного и новых термов (то есть **расширяет** выдачу).
-  * Нет результатов первого прохода → возвращается `(пусто, SearchStats())` с нулевой статистикой.
-  * Нет подходящих термов расширения → итог по исходному запросу (без `snippetQuery`, снипет с начала текста).
-  * Не принимает `first` и `sortMode`.
-* `getMSetTermInfo` — отладка весов: для каждого терма запроса — частота и вес в выдаче (окно `maxResults`). Ключи — термы в индексной форме.
+* `getMatchingTerms` — query terms present in the document (a search is performed first; the termlist table is needed, incompatible with `DB_NO_TERMLIST`).
+* `expandQuery` — terms from the `ESet` (pseudo-relevance feedback) based on a set of “relevant” documents; internal terms (beginning with `P E L T H S`) are filtered out. An empty set of documents gives an empty or nearly empty result.
+* `searchWithExpansion` — two passes: the first `firstPassLimit` results are considered relevant; up to 5 expansion terms are taken from them; the final query is an `OR` of the original and new terms (that is, it **widens** the results).
+  * No results from the first pass → `(empty, SearchStats())` with zero statistics is returned.
+  * No suitable expansion terms → the outcome of the original query (without `snippetQuery`, the snippet taken from the beginning of the text).
+  * Does not accept `first` or `sortMode`.
+* `getMSetTermInfo` — weight debugging: for each query term — its frequency and weight in the results (window of `maxResults`). The keys are terms in index form.
 
 ```nim
 let (res, st) = searchWithExpansion(sw, "охрана труда", smExact, firstPassLimit = 5, finalLimit = 30)
-echo "После расширения найдено примерно: " & $st.totalEstimated
+echo "Approximately found after expansion: " & $st.totalEstimated
 
 for term, info in getMSetTermInfo(sw, "охрана труда"):
   echo term & ": freq=" & $info.freq & " weight=" & $info.weight
@@ -1432,9 +1432,9 @@ for term, info in getMSetTermInfo(sw, "охрана труда"):
 
 ---
 
-## 14. Геопространственный поиск
+## 14. Geospatial Search
 
-### 14.1. Запись координат
+### 14.1. Writing coordinates
 
 ```nim
 proc addGeoValue*(doc: var XapianDocument, lat, lon: float, slot: XapianSlot = SLOT_GEO)
@@ -1442,7 +1442,7 @@ proc indexDocumentWithGeo*(w: IndexWorker, path: string, content: string,
                            lat, lon: float, title: string = "", lang: string = ""): XapianDocId {.discardable.}
 ```
 
-`indexDocumentWithGeo` — то же, что `indexDocument`, плюс координата в `SLOT_GEO`. Границы: широта `[-90; 90]`, долгота `[-180; 180]`; иначе `XapianCppError`. Одна точка на документ; повторный вызов с тем же путём заменяет документ (в том числе его координату).
+`indexDocumentWithGeo` is the same as `indexDocument`, plus a coordinate in `SLOT_GEO`. Bounds: latitude `[-90; 90]`, longitude `[-180; 180]`; otherwise `XapianCppError`. One point per document; a repeated call with the same path replaces the document (including its coordinate).
 
 ### 14.2. `searchByGeo`
 
@@ -1453,12 +1453,12 @@ proc searchByGeo*(w: SearchWorker, lat, lon: float, radiusMetres: float,
                  ): (seq[SearchResult], SearchStats)
 ```
 
-* Документы в радиусе `radiusMetres` метров по большому кругу (`GreatCircleMetric`); в `geoDistance` — расстояние в метрах.
-* `textQuery` (необязательный) комбинируется через `AND`.
-* `sortByDistance = true` — сортировка по возрастанию расстояния (текстовая релевантность на порядок не влияет); `false` — по весу (вес источника обратно пропорционален расстоянию).
-* Документы без `SLOT_GEO` не находятся.
-* По документации Xapian нулевой максимальный радиус в `LatLongDistancePostingSource` означает «без ограничения»: `radiusMetres = 0` не «только эта точка», а «все документы с координатой». Отрицательные значения не используйте.
-* Использует `opts.weightScheme` и опции снипетов воркера.
+* Documents within a radius of `radiusMetres` meters along the great circle (`GreatCircleMetric`); `geoDistance` holds the distance in meters.
+* `textQuery` (optional) is combined via `AND`.
+* `sortByDistance = true` — sorting by increasing distance (text relevance does not affect the order); `false` — by weight (the source's weight is inversely proportional to the distance).
+* Documents without `SLOT_GEO` are not found.
+* According to the Xapian documentation, a zero maximum range in `LatLongDistancePostingSource` means “no limit”: `radiusMetres = 0` is not “this point only” but “all documents with a coordinate”. Do not use negative values.
+* Uses the worker's `opts.weightScheme` and snippet options.
 
 ```nim
 import docsWorker, strformat
@@ -1471,44 +1471,44 @@ commitIndex(idx)
 
 let (res, _) = searchByGeo(asSearchWorker(idx), -4.3100, 15.2900, 10_000.0, "площадка")
 for r in res:
-  echo &"{r.title}: {r.geoDistance:.0f} м"
+  echo &"{r.title}: {r.geoDistance:.0f} m"
 ```
 
-(Если читателя открывают отдельно после `commitIndex`, используйте `newSearchWorker`; `asSearchWorker` показан для краткости и не должен закрываться отдельно от писателя.)
+(If the reader is opened separately after `commitIndex`, use `newSearchWorker`; `asSearchWorker` is shown for brevity and must not be closed separately from the writer.)
 
 ---
 
-## 15. Снипеты, подсветка, усечение строк
+## 15. Snippets, Highlighting, String Truncation
 
-### 15.1. Ручной снипет: `generateSnippet`
+### 15.1. Manual snippet: `generateSnippet`
 
 ```nim
 proc generateSnippet*(content: string, query: string = "", maxLen: int = 200): string
 ```
 
-* `maxLen` — максимум **символов** (рун), не байт.
-* Если `query` задан: ищется первое (в порядке слов запроса) слово, найденное в тексте без учёта регистра (Unicode); окно начинается за 50 байт до совпадения (с откатом на границу символа), к началу добавляется `…`, если текст обрезан слева, к концу — `…`, если обрезан справа.
-* Если ничего не найдено или `query` пуст: текст целиком (если не длиннее `maxLen`) либо первые `maxLen` символов + `…`.
-* Пустой `content` → `""`.
-* В `search*` вместо `query` передаются **основы** слов запроса (`snippetTerms`). Для регулярных русских слов основа — префикс словоформы, и поиск работает; для супплетивных форм (`человек` / `люди`) совпадения не будет, и снипет начнётся с начала текста.
-* Если Unicode-приведение к нижнему регистру меняет длину строки (редкие символы вроде `İ`), используется ASCII-приведение — тогда регистронезависимость для кириллицы теряется.
-* Длина ручного снипета в `search*` фиксирована — **200 символов**; `opts.snippetLength` относится только к нативным.
-* Переводы строк внутри снипета сохраняются.
+* `maxLen` — the maximum number of **characters** (runes), not bytes.
+* If `query` is given: the first word (in query word order) found in the text case-insensitively (Unicode) is located; the window starts 50 bytes before the match (backing off to a character boundary); `…` is added at the start if the text is cut on the left, and at the end if it is cut on the right.
+* If nothing is found or `query` is empty: the whole text (if not longer than `maxLen`) or the first `maxLen` characters + `…`.
+* Empty `content` → `""`.
+* In `search*`, the **stems** of the query words (`snippetTerms`) are passed instead of `query`. For regular Russian words the stem is a prefix of the word form, and the search works; for suppletive forms (`человек` / `люди`) there will be no match, and the snippet will start from the beginning of the text.
+* If Unicode lowercasing changes the length of the string (rare characters such as `İ`), ASCII lowercasing is used — case-insensitivity for Cyrillic is then lost.
+* The length of the manual snippet in `search*` is fixed — **200 characters**; `opts.snippetLength` applies only to native ones.
+* Line breaks inside the snippet are preserved.
 
 ```nim
 echo generateSnippet("Правила охраны труда на строительной площадке…", "охран", 40)
-echo generateSnippet("", "что-то")                      # пустая строка
-echo generateSnippet("короткий текст", "")              # текст целиком
+echo generateSnippet("", "что-то")                      # empty string
+echo generateSnippet("короткий текст", "")              # the whole text
 ```
 
-### 15.2. Нативные снипеты (`useNativeSnippet`)
+### 15.2. Native snippets (`useNativeSnippet`)
 
-Включаются `opts.useNativeSnippet = true` и требуют `indexPositions = true`. Вызывается `MSet::snippet()` со стеммером, флагами `SNIPPET_BACKGROUND_MODEL | SNIPPET_EXHAUSTIVE`, подсветкой `<b>…</b>` и многоточием `...` (три точки). Длина — `opts.snippetLength` **байт**.
+Enabled by `opts.useNativeSnippet = true` and require `indexPositions = true`. `MSet::snippet()` is called with the stemmer, the flags `SNIPPET_BACKGROUND_MODEL | SNIPPET_EXHAUSTIVE`, `<b>…</b>` highlighting and an ellipsis `...` (three dots). The length is `opts.snippetLength` **bytes**.
 
-* Результат — HTML (текст экранирован Xapian), `snippetIsHtml = true`. Текстовые форматы (`ofPlain`, `ofCsv`, `ofJson`, `ofMarkdown`, `displayResults`) удаляют теги и декодируют сущности (`plainSnippet`); `ofHtml` вставляет HTML как есть и **игнорирует** `hiTerms`.
-* Нативный снипет работает по сохранённым 64 КиБ текста.
-* Только `search`, `searchWithExpansion` и `searchByGeo` передают основы запроса для подсветки; в `searchBy*` и `searchCombined` нативные снипеты не включаются вообще.
-* При пустом сохранённом тексте используется ручной путь (результат пуст).
+* The result is HTML (the text is escaped by Xapian), `snippetIsHtml = true`. The text formats (`ofPlain`, `ofCsv`, `ofJson`, `ofMarkdown`, `displayResults`) remove tags and decode entities (`plainSnippet`); `ofHtml` inserts the HTML as is and **ignores** `hiTerms`.
+* The native snippet works on the saved 64 KiB of text.
+* Only `search`, `searchWithExpansion` and `searchByGeo` pass the query stems for highlighting; in `searchBy*` and `searchCombined` native snippets are not enabled at all.
+* With empty saved text, the manual path is used (the result is empty).
 
 ### 15.3. `highlightTerms`
 
@@ -1516,13 +1516,13 @@ echo generateSnippet("короткий текст", "")              # текс�
 proc highlightTerms*(text: string, terms: seq[string], color: ForegroundColor = fgYellow): string
 ```
 
-Подсвечивает ANSI-цветом (`std/terminal`) вхождения слов `terms` без учёта регистра (в том числе кириллицы) за один проход.
+Highlights with an ANSI color (`std/terminal`) the occurrences of the words `terms`, case-insensitively (including Cyrillic), in a single pass.
 
-* Пересекающиеся и соседние совпадения объединяются; повреждения вставленных управляющих последовательностей короткими термами (`"1"`, `"m"`) исключены.
-* Пустой текст или пустой список → текст без изменений. Пустые термы игнорируются.
-* Подсвечиваются вхождения **подстроки**: терм `кни` подсветит начало в `книга`, `книги`, а также в середине слов.
-* При смене длины после приведения регистра используется ASCII-приведение (см. 15.1).
-* Передавайте слова (или основы, как префиксы), но не операторы.
+* Overlapping and adjacent matches are merged; damage to inserted escape sequences by short terms (`"1"`, `"m"`) is ruled out.
+* Empty text or empty list → the text unchanged. Empty terms are ignored.
+* **Substring** occurrences are highlighted: the term `кни` will highlight the beginning of `книга`, `книги`, and also matches in the middle of words.
+* If the length changes after lowercasing, ASCII lowercasing is used (see 15.1).
+* Pass words (or stems, as prefixes), not operators.
 
 ```nim
 echo highlightTerms("Правила охраны труда", @["охран", "труд"], fgGreen)
@@ -1534,11 +1534,11 @@ echo highlightTerms("Правила охраны труда", @["охран", "�
 proc truncate*(text: string, maxLen: int, ellipsis: string = "…"): string
 ```
 
-Усечение по числу **символов**; текст не длиннее `maxLen` возвращается как есть. `maxLen = 0` → только `ellipsis` (для непустого текста). Кириллица не рвётся посреди символа.
+Truncation by the number of **characters**; text not longer than `maxLen` is returned as is. `maxLen = 0` → only `ellipsis` (for non-empty text). Cyrillic is not broken in the middle of a character.
 
 ---
 
-## 16. Форматирование и экспорт результатов
+## 16. Formatting and Exporting Results
 
 ### 16.1. `formatResults`
 
@@ -1547,28 +1547,28 @@ proc formatResults*(results: seq[SearchResult], fmt: OutputFormat,
                     hiTerms: seq[string] = @[]): string
 ```
 
-| Формат | Содержимое | Особенности и граничные случаи |
-|--------|------------|--------------------------------|
-| `ofPlain` | `[N] путь (P%)`, строка со снипетом, `---` | `N = rank + 1`; снипет без тегов; переводы строк в снипете сохраняются; `hiTerms` не используются |
-| `ofTable` | заголовок и строки `№ % путь заголовок` | путь усекается до 48, заголовок до 28 символов; **снипет не выводится** |
-| `ofJson` | `pretty`-массив объектов | поля: `docId, rank, path, title, score, percent, snippet, modified, size, lang, type, geoDistance, matchingTerms`; **`rank` — с нуля** (в других форматах `rank + 1`); пустая выдача → `[]` |
-| `ofCsv` | заголовок `rank,percent,path,title,score,snippet` | поля `path`, `title`, `snippet` берутся в кавычки (`"` удваиваются); переводы строк в снипете остаются внутри кавычек (допустимо по RFC 4180, но простые построчные парсеры сломаются); `score` — 4 знака |
-| `ofHtml` | `<ol class="xapian-results">` со списком `<li>` | `path` и `title` экранируются; снипет — готовый HTML или экранированный текст с `<mark>` вокруг `hiTerms`; пустая выдача → пустой `<ol>` |
-| `ofMarkdown` | заголовок третьего уровня `[N] заголовок` с процентом, строка `**Path:**`, цитата `>` | снипет сводится к одной строке; `hiTerms` оборачиваются в `**…**` |
+| Format | Contents | Specifics and edge cases |
+|--------|----------|--------------------------|
+| `ofPlain` | `[N] path (P%)`, a line with the snippet, `---` | `N = rank + 1`; snippet without tags; line breaks in the snippet are preserved; `hiTerms` are not used |
+| `ofTable` | a header and rows `№ % path title` | path is truncated to 48, title to 28 characters; **the snippet is not output** |
+| `ofJson` | a `pretty` array of objects | fields: `docId, rank, path, title, score, percent, snippet, modified, size, lang, type, geoDistance, matchingTerms`; **`rank` is zero-based** (in other formats `rank + 1`); empty results → `[]` |
+| `ofCsv` | header `rank,percent,path,title,score,snippet` | the fields `path`, `title`, `snippet` are quoted (`"` is doubled); line breaks in the snippet remain inside the quotes (allowed by RFC 4180, but simple line-based parsers will break); `score` — 4 decimal places |
+| `ofHtml` | `<ol class="xapian-results">` with a list of `<li>` | `path` and `title` are escaped; the snippet is ready-made HTML or escaped text with `<mark>` around `hiTerms`; empty results → an empty `<ol>` |
+| `ofMarkdown` | a third-level heading `[N] title` with the percentage, a `**Path:**` line, a `>` quote | the snippet is collapsed into one line; `hiTerms` are wrapped in `**…**` |
 
-Граничные случаи:
+Edge cases:
 
-* `href` в `ofHtml` — это значение `path` после экранирования, но **не URL-кодирование и не проверка схемы**. Если в `path` попадут недоверенные URI (`javascript:...`, из `indexDocument`), страница станет уязвимой. Фильтруйте схемы на своей стороне.
-* `ofHtml` и `hiTerms`: подсветка работает на экранированном тексте; при изменении длины строки после приведения регистра подсветка пропускается; частично пересекающиеся диапазоны — вторая часть отбрасывается.
-* `ofMarkdown`: подстановка `replace(snip, t, "**" & t & "**")` регистрозависима и последовательна — если один терм содержит другой, получатся вложенные `****`. Заголовок и путь не экранируются: обратная кавычка в пути сломает `` `…` ``.
-* Пустой `results` для `ofPlain`/`ofTable` даёт пустую строку (для `ofTable` — только шапка).
+* `href` in `ofHtml` is the value of `path` after escaping, but **without URL encoding and without a scheme check**. If untrusted URIs (`javascript:...`, from `indexDocument`) get into `path`, the page becomes vulnerable. Filter schemes on your side.
+* `ofHtml` and `hiTerms`: highlighting works on the escaped text; if the string length changes after lowercasing, highlighting is skipped; with partially overlapping ranges, the second part is discarded.
+* `ofMarkdown`: the substitution `replace(snip, t, "**" & t & "**")` is case-sensitive and sequential — if one term contains another, nested `****` results. The title and path are not escaped: a backtick in the path will break `` `…` ``.
+* An empty `results` gives an empty string for `ofPlain`/`ofTable` (for `ofTable` — only the header).
 
 ```nim
 let (res, stats) = search(sw, "охрана труда")
 echo formatResults(res, ofPlain)
 ```
 
-Пример вывода `ofPlain`:
+Example `ofPlain` output:
 
 ```
 [1] /home/maria/docs/hse-plan.md (100%)
@@ -1587,22 +1587,22 @@ proc displayResults*(results: seq[SearchResult], stats: SearchStats, hiTerms: se
 ```
 
 * `printResults` — `echo formatResults(...)`.
-* `displayResults` — сводка для терминала: `🔍 Найдено: ~N | Показано: K | Время: X.Xмс`, при наличии — строка `📝 Возможно, вы искали: "…"`, затем разделитель, результаты (`[номер] путь (процент%)` и снипет с ANSI-подсветкой `hiTerms`) и разделитель. Рассчитана на терминал с UTF-8 и поддержкой эмодзи.
+* `displayResults` — a summary for the terminal: `🔍 Найдено: ~N | Показано: K | Время: X.Xмс` (found, shown, time in ms), if present — the line `📝 Возможно, вы искали: "…"` (“did you mean”), then a separator, the results (`[number] path (percent%)` and the snippet with ANSI highlighting of `hiTerms`) and a separator. Designed for a terminal with UTF-8 and emoji support.
 
 ```nim
 let (res, st) = search(sw, "охрана труда")
 displayResults(res, st, @["охран", "труд"])
 ```
 
-### 16.3. Экспорт
+### 16.3. Export
 
 ```nim
 proc exportResults*(results: seq[SearchResult], filePath: string, fmt: OutputFormat = ofJson)
 proc saveReport*(results: seq[SearchResult], stats: SearchStats, filePath: string)
 ```
 
-* `exportResults` записывает `formatResults` в файл (**перезаписывая**); ошибки ввода-вывода (`IOError`) не переводятся в `XapianCppError`.
-* `saveReport` пишет JSON: объект `stats` (оценки, время, исправленный запрос, максимальный вес) и массив `results` в формате `ofJson`.
+* `exportResults` writes `formatResults` to a file (**overwriting**); I/O errors (`IOError`) are not translated into `XapianCppError`.
+* `saveReport` writes JSON: a `stats` object (estimates, time, corrected query, maximum weight) and a `results` array in `ofJson` format.
 
 ```nim
 exportResults(res, "/tmp/results.csv", ofCsv)
@@ -1615,13 +1615,13 @@ saveReport(res, st, "/tmp/report.json")
 proc escapeHtml*(text: string): string
 ```
 
-Экранирует `& < > "`; апостроф **не** экранируется. Подходит для текста и значений атрибутов в двойных кавычках.
+Escapes `& < > "`; the apostrophe is **not** escaped. Suitable for text and for attribute values in double quotes.
 
 ---
 
-## 17. Агрегация, сортировка и пагинация на стороне клиента
+## 17. Client-side Aggregation, Sorting and Pagination
 
-Все функции работают над **уже полученным** `seq[SearchResult]` (обычно одним окном выдачи).
+All functions operate on an **already obtained** `seq[SearchResult]` (usually a single result window).
 
 ```nim
 proc groupByField*(results: seq[SearchResult], field: string): Table[string, seq[SearchResult]]
@@ -1633,16 +1633,16 @@ proc deduplicateByPath*(results: seq[SearchResult]): seq[SearchResult]
 proc topN*(results: seq[SearchResult], n: int): seq[SearchResult]
 ```
 
-| Функция | Поведение и граничные случаи |
-|---------|------------------------------|
-| `groupByField` / `countByField` | поле: `"ext"`/`"type"` → `fileType`; `"lang"` → `lang`; `"modified"` → `yyyyMMdd` (первые 8 символов даты); любое другое → значение `r.metadata[field]` или `"unknown"` (поскольку `metadata` модулем не заполняется, это всегда `"unknown"`, если вы не заполнили её сами). Ключ — пустая строка, если у документа пустое значение |
-| `sortResults` | локальная **устойчивая** сортировка окна: `smRelevance` — по `score` по убыванию; `smAlpha*` — по пути; `smDate*` — по `modified` (строки); `smSize*` — по `fileSize`; `smGeoProximity` — по `geoDistance` (при отсутствии гео все нули, порядок сохраняется) |
-| `filterByScore` | оставляет результаты с `percent ≥ minPercent` и `score ≥ minScore`; при `wsBool` и других вырожденных схемах отсечёт всё, что ненулевое |
-| `paginateResults` | страницы с **1**; `page < 1` трактуется как первая; выход за пределы → `@[]`; `perPage` должен быть > 0 |
-| `deduplicateByPath` | оставляет первое вхождение каждого пути (полезно после объединения выдач) |
-| `topN` | первые `n` (или все, если их меньше); `n` должен быть ≥ 0 |
+| Function | Behavior and edge cases |
+|----------|-------------------------|
+| `groupByField` / `countByField` | field: `"ext"`/`"type"` → `fileType`; `"lang"` → `lang`; `"modified"` → `yyyyMMdd` (first 8 characters of the date); any other → the value of `r.metadata[field]` or `"unknown"` (since `metadata` is not filled in by the module, this is always `"unknown"` unless you have filled it in yourself). The key is an empty string if the document has an empty value |
+| `sortResults` | local **stable** sort of the window: `smRelevance` — by `score` descending; `smAlpha*` — by path; `smDate*` — by `modified` (strings); `smSize*` — by `fileSize`; `smGeoProximity` — by `geoDistance` (without geo all are zeros, the order is preserved) |
+| `filterByScore` | keeps results with `percent ≥ minPercent` and `score ≥ minScore`; with `wsBool` and other degenerate schemes it will cut off everything if a non-zero threshold is set |
+| `paginateResults` | pages start at **1**; `page < 1` is treated as the first; out of bounds → `@[]`; `perPage` must be > 0 |
+| `deduplicateByPath` | keeps the first occurrence of each path (useful after merging result sets) |
+| `topN` | the first `n` (or all, if there are fewer); `n` must be ≥ 0 |
 
-Принципиальное отличие от серверной сортировки: `sortResults` не меняет, **какие** документы попали в окно. Если нужна сортировка по дате всей выборки, задавайте `sortMode` в `search`.
+The fundamental difference from server-side sorting: `sortResults` does not change **which** documents made it into the window. If you need the whole result set sorted by date, set `sortMode` in `search`.
 
 ```nim
 var (res, _) = search(sw, "протокол", limit = 100)
@@ -1657,7 +1657,7 @@ let page2 = paginateResults(res, 2, 20)
 
 ---
 
-## 18. Утилиты и информация о базе
+## 18. Utilities and Database Information
 
 ```nim
 proc stemWord*(w: IndexWorker | SearchWorker, word: string): string
@@ -1674,31 +1674,31 @@ proc xapianVersion*(): string
 proc xapianVersionTuple*(): tuple[major, minor, rev: int]
 ```
 
-| Функция | Замечания |
-|---------|-----------|
-| `stemWord` | основа слова стеммером воркера; удобно проверить, как слово лежит в индексе: `stemWord(sw, "кошки")` → `кошк` |
-| `getIndexStats` | `terms` считается **полным проходом по словарю** (O(N)) — дорого на больших базах; `docs` — через хэндл записи (для точного числа после удалений — `getDocCountFresh`) |
-| `printIndexStats` | выводит документы, термы, среднюю и суммарную длину |
-| `getDatabaseInfo` | `uuid` — `""` для in-memory; `hasPositions` — хранит ли база позиции (по базе в целом) |
-| `validateIndex` | `true`, если документов больше нуля; это **не** проверка целостности (для неё — `checkIndex`) |
-| `getSupportedExtensions` | расширения по умолчанию (без точки) |
-| `getStemLanguages` | строка с языками, доступными в Xapian (разделитель задаёт Xapian) |
-| `iterateMetadataKeys` | ключи пользовательских метаданных с префиксом |
-| `iterateSynonymKeys`, `getSynonyms` | в базе без поддержки синонимов (in-memory) — пустые списки |
-| `xapianVersion`, `xapianVersionTuple` | `"2.2.1"` и `(2, 2, 1)` |
+| Function | Notes |
+|----------|-------|
+| `stemWord` | the stem of a word by the worker's stemmer; handy for checking how a word is stored in the index: `stemWord(sw, "кошки")` → `кошк` |
+| `getIndexStats` | `terms` is counted by a **full pass over the vocabulary** (O(N)) — expensive on large databases; `docs` — via the write handle (for an exact number after deletions — `getDocCountFresh`) |
+| `printIndexStats` | prints documents, terms, average and total length |
+| `getDatabaseInfo` | `uuid` — `""` for in-memory; `hasPositions` — whether the database stores positions (for the database as a whole) |
+| `validateIndex` | `true` if there is more than zero documents; this is **not** an integrity check (for that — `checkIndex`) |
+| `getSupportedExtensions` | default extensions (without the dot) |
+| `getStemLanguages` | a string with the languages available in Xapian (the separator is set by Xapian) |
+| `iterateMetadataKeys` | keys of user metadata with the prefix |
+| `iterateSynonymKeys`, `getSynonyms` | in a database without synonym support (in-memory) — empty lists |
+| `xapianVersion`, `xapianVersionTuple` | `"2.2.1"` and `(2, 2, 1)` |
 
 ```nim
 echo "Xapian " & xapianVersion()
 echo stemWord(sw, "строительство")
 let info = getDatabaseInfo(sw)
-echo "Документов: " & $info.docs & ", UUID: " & info.uuid
+echo "Documents: " & $info.docs & ", UUID: " & info.uuid
 ```
 
 ---
 
-## 19. Рецепты
+## 19. Recipes
 
-### 19.1. Служба: периодическая синхронизация + живой поиск
+### 19.1. A service: periodic synchronization + live search
 
 ```nim
 import docsWorker, os
@@ -1713,18 +1713,18 @@ let
 
 proc syncOnce() =
   if not dirExists(DocsDir):
-    echo "Каталог недоступен, синхронизация пропущена"
+    echo "Directory unavailable, synchronization skipped"
     return
   let rep = indexDirectoryIncremental(idx, DocsDir)
   echo "+" & $rep.added & " ~" & $rep.updated & " -" & $rep.removed
-  discard reopen(sw)                     # читатель подхватывает новую ревизию
+  discard reopen(sw)                     # the reader picks up the new revision
 
 proc ask(q: string) =
   try:
     let (res, st) = search(sw, q)
     displayResults(res, st)
   except XapianCppError:
-    discard reopen(sw)                   # DatabaseModifiedError → одна повторная попытка
+    discard reopen(sw)                   # DatabaseModifiedError → one retry
     let (res, st) = search(sw, q)
     displayResults(res, st)
 
@@ -1734,174 +1734,174 @@ close(sw)
 close(idx)
 ```
 
-### 19.2. Смена языка стеммера
+### 19.2. Changing the stemmer language
 
-Основы хранятся в индексе, поэтому смена `stemLang` требует переиндексации:
+Stems are stored in the index, so changing `stemLang` requires reindexing:
 
 ```nim
 var opts = defaultIndexOptions()
 opts.stemLang = "french"
 let idx = newIndexWorker("/var/lib/myindex", opts)
-clearIndex(idx)                          # ВНИМАНИЕ: удаляет каталог базы целиком
+clearIndex(idx)                          # WARNING: deletes the entire database directory
 discard indexDirectory(idx, "/home/maria/docs")
 close(idx)
 ```
 
-Читатели после этого открывайте с тем же языком: `newSearchWorker(path, "french")`.
+Afterwards, open readers with the same language: `newSearchWorker(path, "french")`.
 
-### 19.3. Поиск по мере набора
+### 19.3. Search as you type
 
 ```nim
 proc suggest(sw: SearchWorker, typed: string): seq[SearchResult] =
-  # Последнее слово — как префикс, слова до него — обязательные.
+  # The last word is a prefix, the words before it are mandatory.
   let (res, _) = search(sw, typed, smFuzzy, limit = 10)
   result = res
 
-echo autocomplete(sw, "охр", 8)          # варианты завершения слова (основы)
+echo autocomplete(sw, "охр", 8)          # word completion options (stems)
 let r = suggest(sw, "правила охран")
 ```
 
-### 19.4. Поиск только по заголовкам определённого типа
+### 19.4. Searching only titles of a certain type
 
 ```nim
 let (res, _) = search(sw, "title:протокол AND ext:md AND NOT черновик", smBoolean, sortMode = smDateDesc)
 ```
 
-### 19.5. HTML-страница результатов
+### 19.5. HTML results page
 
 ```nim
-sw.opts.useNativeSnippet = true          # снипеты с <b>…</b>, уже экранированные
+sw.opts.useNativeSnippet = true          # snippets with <b>…</b>, already escaped
 let (res, _) = search(sw, "охрана труда")
 writeFile("/tmp/results.html",
           "<!doctype html><meta charset=\"utf-8\">" & formatResults(res, ofHtml))
 ```
 
-Если путь может содержать недоверенные URI, предварительно отфильтруйте результаты (см. замечание к `ofHtml`).
+If a path may contain untrusted URIs, filter the results beforehand (see the note on `ofHtml`).
 
-### 19.6. Индексация без позиций для экономии места
+### 19.6. Indexing without positions to save space
 
 ```nim
 var opts = defaultIndexOptions()
-opts.indexPositions = false              # база меньше; фразы/NEAR/нативные снипеты недоступны
+opts.indexPositions = false              # smaller database; phrases/NEAR/native snippets unavailable
 let idx = newIndexWorker("/var/lib/small-index", opts)
 ```
 
-Помните: `smPhrase`, `smNear` и фразы в кавычках вернут **пустую выдачу** без ошибки.
+Remember: `smPhrase`, `smNear` and quoted phrases will return **empty results** without an error.
 
-### 19.7. Проверка идентичности документов
+### 19.7. Checking document identity
 
 ```nim
 let p = "/home/maria/docs/a.txt"
 echo pathHash(p)                         # F01BA8C8C4517CB4
-echo findDocIdByPath(idx, p)             # 0, если не проиндексирован
+echo findDocIdByPath(idx, p)             # 0 if not indexed
 ```
 
 ---
 
-## 20. Сводная таблица граничных случаев
+## 20. Summary Table of Edge Cases
 
-| № | Ситуация | Результат |
-|---|----------|-----------|
-| 1 | Пустой/«беззнаковый» запрос (`""`, `"!!!"`) | пустая выдача, не ошибка |
-| 2 | Висящий оператор в `smBoolean` | `XapianCppError` |
-| 3 | `smPhrase`/`smNear` на базе без позиций | пустая выдача |
-| 4 | Запрос в `smBoolean` с английскими `or/and/not` как словами | воспринимаются как операторы |
-| 5 | `limit = 0` или отрицательный | заменяется на `maxResults` |
-| 6 | `first` больше числа совпадений | пустой список, статистика заполнена |
-| 7 | Разные написания пути (`a.txt`, `./a.txt`, абсолютный) | разные документы |
-| 8 | Путь > 240 байт | индексируется, но `path:` не находит; `searchByPath` находит |
-| 9 | Файл < 2 байт, бинарный, пустой | `indexFile` → `false` |
-| 10 | Файл стал пустым после индексации | старый документ остаётся |
-| 11 | `indexFile` на файле с «чужим» расширением | индексируется (список расширений не проверяется) |
-| 12 | `indexDirectory` на несуществующем каталоге | `0`, без ошибки |
-| 13 | `indexDirectoryIncremental` на недоступном каталоге при `removeMissing` | удаляются все документы префикса |
-| 14 | `deleteByPathPrefix("")` | удаляет всё |
-| 15 | `deleteByPathPrefix("/data")` | затрагивает и `/data2/...` |
-| 16 | `clearIndex` | удаляется весь каталог базы |
-| 17 | `newIndexWorker(":memory:")` | создаётся каталог `:memory:`; используйте `newInMemoryWorker` |
-| 18 | Второй писатель на ту же базу | `XapianCppError` (блокировка) |
-| 19 | Читатель отстал от писателя | `XapianCppError` → `reopen` и повтор |
-| 20 | Язык стеммера поиска ≠ индексации | находится меньше; нужна переиндексация/правильный язык |
-| 21 | Файл не в UTF-8 (cp1251) | декодируется (`fallbackCp1251`); KOI8-R/cp866 — мусор |
-| 22 | UTF-16 без BOM | считается бинарным, пропускается |
-| 23 | Нулевые байты после 8192-го байта | индексация обрывается на первом нуле |
-| 24 | `&mdash;`, `&laquo;` в HTML | остаются буквально |
-| 25 | Одиночный `<` в HTML/XML | съедает текст до ближайшего `>` |
-| 26 | Короткие формы дат (`"2024"`, `"2024-05"`) | дополняются автоматически, верхняя граница включительна |
-| 27 | `searchByExtension("")` | документы без расширения |
-| 28 | `searchCombined` с пустым `textQuery` | не возвращает «всё по фильтрам» |
-| 29 | `searchByGeo` с радиусом `0` | без ограничения радиуса (по документации Xapian) |
-| 30 | `smGeoProximity` в `search` | молча = релевантность |
-| 31 | Нативный снипет + `ofHtml` | HTML вставляется как есть, `hiTerms` игнорируются |
-| 32 | `path` с URI-схемой `javascript:` в `ofHtml` | риск XSS: нужна фильтрация |
-| 33 | `getDocument` на несуществующем id | `none` |
-| 34 | `deleteDocumentById` на несуществующем id | `XapianCppError` |
-| 35 | `getAllTerms` без префикса на большой базе | огромный результат |
-| 36 | `autocomplete` с префиксом длиннее основы | пусто |
-| 37 | Синонимы заданы, но поиск их «не видит» | режимы не включают `FLAG_SYNONYM` |
-| 38 | `wsBool`/`wsCoord` и сортировка по релевантности | вырожденные оценки |
-| 39 | Закрытый воркер | `XapianCppError` на любой операции |
-| 40 | `close` на `asSearchWorker`-читателе | может закрыть общую базу |
-| 41 | `compactIndex` без `noRenumber` | `docId` меняются |
-| 42 | Смена часового пояса/перевод часов | инкрементальная индексация переиндексирует файлы |
-| 43 | Две правки файла в одну секунду без смены размера | не замечается инкрементальной индексацией |
-| 44 | Одно слово в `smPhrase`/`smNear` | как `smExact` |
-| 45 | Стоп-слова в запросе `smExact` | обязательны (не отбрасываются) |
-| 46 | Английские слова при русском стеммере | не стеммируются |
-| 47 | Слово за пределами первых 64 КиБ файла | находится, но не отображается в снипете |
-| 48 | `ofJson.rank` | с нуля (в остальных форматах `rank + 1`) |
-| 49 | `queryTimeMs` | процессорное время `getMSet` |
-| 50 | `chunkSize`, `sortSlot` | не используются |
-
----
-
-## 21. Наблюдения о коде (для сопровождающего)
-
-Раздел не относится к API, а фиксирует то, что обнаруживается при внимательном чтении и пригодится при доработке.
-
-### 21.1. Неиспользуемые элементы
-
-* `IndexOptions.chunkSize`, параметр `sortSlot` в `searchQuery`, поля `IndexWorker.sortMode` и `IndexWorker.qparser` (у `IndexWorker` парсер строится заново на каждый запрос) — в логике не участвуют.
-* `PREFIX_TYPE` не индексируется; `type:` — синоним `ext:`.
-* `SearchResult.metadata` никогда не заполняется модулем (используется только `groupByField`/`countByField` как запасной вариант).
-* `setupQueryParserW` (парсер без привязки к базе) нужен только для `IndexWorker.qparser`.
-
-### 21.2. Расхождения в применении `opts`
-
-* `opts.weightScheme` учитывают `search`, `searchWithExpansion`, `searchByGeo`; не учитывают `searchByField`, `searchByLang`, `searchByExtension`, `searchByDateRange`, `searchBySize`, `searchCombined`, `searchByPath` (всегда `wsBM25`), а также `getMSetTermInfo`.
-* Нативные снипеты включаются по `opts` только в `search`, `searchWithExpansion`, `searchByGeo`.
-
-### 21.3. Функциональные пробелы
-
-* Синонимы и исправление орфографии не влияют на сам запрос: нужны флаги `FLAG_SYNONYM`/`FLAG_AUTO_SYNONYMS` (синонимы) и применение `correctedQuery` в вызывающем коде.
-* `searchCombined` при пустом `textQuery` не работает как «только фильтры».
-* `indexFile` не удаляет устаревший документ, если файл стал непригоден для индексации.
-* `smGeoProximity` в `search` недостижим без `geoKeyMaker`.
-* `ofHtml`: нет проверки URI-схемы в `href`; `ofMarkdown`: нет экранирования.
-* `deleteByPathPrefix`: нет защиты от пустого префикса и от пересечения границ каталогов.
-* `indexDirectoryIncremental`: нет защиты от массового удаления при недоступном каталоге.
-* Исключения конструкторов запросов не переводятся в `XapianCppError`.
-* `stripMarkup`: простой разбор тегов (одиночный `<`, `>` в атрибутах, CDATA).
-
-### 21.4. Идеи улучшений
-
-1. Нормализовать путь (`absolutePath` + `normalizedPath`) в одном месте перед вычислением хэша.
-2. Добавить параметр `first`/`sortMode`/`scheme` в `searchBy*` или построить их на общем `searchQueryEx`.
-3. Включить `FLAG_SYNONYM` в режимах `smBoolean`/`smFuzzy` по опции.
-4. Блокировка «массового удаления»: порог доли удаляемых документов в `indexDirectoryIncremental`.
-5. Явная проверка `w.closed` в публичных процедурах с понятным сообщением об ошибке.
+| # | Situation | Result |
+|---|-----------|--------|
+| 1 | Empty query or one without any letters or digits (`""`, `"!!!"`) | empty results, not an error |
+| 2 | Dangling operator in `smBoolean` | `XapianCppError` |
+| 3 | `smPhrase`/`smNear` on a database without positions | empty results |
+| 4 | Query in `smBoolean` with English `or/and/not` as words | treated as operators |
+| 5 | `limit = 0` or negative | replaced by `maxResults` |
+| 6 | `first` greater than the number of matches | empty list, statistics filled in |
+| 7 | Different spellings of a path (`a.txt`, `./a.txt`, absolute) | different documents |
+| 8 | Path > 240 bytes | indexed, but `path:` does not find it; `searchByPath` does |
+| 9 | File < 2 bytes, binary, empty | `indexFile` → `false` |
+| 10 | File became empty after indexing | the old document remains |
+| 11 | `indexFile` on a file with a “foreign” extension | indexed (the extension list is not checked) |
+| 12 | `indexDirectory` on a nonexistent directory | `0`, without an error |
+| 13 | `indexDirectoryIncremental` on an inaccessible directory with `removeMissing` | all documents of the prefix are deleted |
+| 14 | `deleteByPathPrefix("")` | deletes everything |
+| 15 | `deleteByPathPrefix("/data")` | also affects `/data2/...` |
+| 16 | `clearIndex` | the entire database directory is deleted |
+| 17 | `newIndexWorker(":memory:")` | a directory `:memory:` is created; use `newInMemoryWorker` |
+| 18 | A second writer on the same database | `XapianCppError` (lock) |
+| 19 | A reader has fallen behind the writer | `XapianCppError` → `reopen` and retry |
+| 20 | Stemmer language of search ≠ that of indexing | fewer matches; reindexing/the correct language needed |
+| 21 | File not in UTF-8 (cp1251) | decoded (`fallbackCp1251`); KOI8-R/cp866 — garbage |
+| 22 | UTF-16 without BOM | considered binary, skipped |
+| 23 | Null bytes after the 8192nd byte | indexing is cut off at the first null |
+| 24 | `&mdash;`, `&laquo;` in HTML | remain literally |
+| 25 | A lone `<` in HTML/XML | eats text up to the nearest `>` |
+| 26 | Short date forms (`"2024"`, `"2024-05"`) | padded automatically, the upper bound is inclusive |
+| 27 | `searchByExtension("")` | documents without an extension |
+| 28 | `searchCombined` with an empty `textQuery` | does not return “everything matching the filters” |
+| 29 | `searchByGeo` with radius `0` | no radius limit (per the Xapian documentation) |
+| 30 | `smGeoProximity` in `search` | silently = relevance |
+| 31 | Native snippet + `ofHtml` | HTML is inserted as is, `hiTerms` are ignored |
+| 32 | `path` with the `javascript:` URI scheme in `ofHtml` | XSS risk: filtering needed |
+| 33 | `getDocument` on a nonexistent id | `none` |
+| 34 | `deleteDocumentById` on a nonexistent id | `XapianCppError` |
+| 35 | `getAllTerms` without a prefix on a large database | huge result |
+| 36 | `autocomplete` with a prefix longer than the stem | empty |
+| 37 | Synonyms are set, but search “does not see” them | the modes do not enable `FLAG_SYNONYM` |
+| 38 | `wsBool`/`wsCoord` and sorting by relevance | degenerate scores |
+| 39 | Closed worker | `XapianCppError` on any operation |
+| 40 | `close` on an `asSearchWorker` reader | may close the shared database |
+| 41 | `compactIndex` without `noRenumber` | `docId`s change |
+| 42 | Time zone change/clock change | incremental indexing reindexes files |
+| 43 | Two edits of a file within one second without a size change | not noticed by incremental indexing |
+| 44 | A single word in `smPhrase`/`smNear` | like `smExact` |
+| 45 | Stop words in an `smExact` query | mandatory (not discarded) |
+| 46 | English words with the Russian stemmer | not stemmed |
+| 47 | A word beyond the first 64 KiB of a file | found, but not shown in the snippet |
+| 48 | `ofJson.rank` | zero-based (in other formats `rank + 1`) |
+| 49 | `queryTimeMs` | CPU time of `getMSet` |
+| 50 | `chunkSize`, `sortSlot` | not used |
 
 ---
 
-## 22. Алфавитный указатель API
+## 21. Observations on the Code (for the Maintainer)
 
-| Имя | Раздел |
-|-----|--------|
+This section does not concern the API; it records what is discovered on careful reading and will be useful during further development.
+
+### 21.1. Unused elements
+
+* `IndexOptions.chunkSize`, the `sortSlot` parameter in `searchQuery`, the fields `IndexWorker.sortMode` and `IndexWorker.qparser` (for `IndexWorker` the parser is built anew for every query) — take no part in the logic.
+* `PREFIX_TYPE` is not indexed; `type:` is a synonym of `ext:`.
+* `SearchResult.metadata` is never filled in by the module (used only by `groupByField`/`countByField` as a fallback).
+* `setupQueryParserW` (a parser not bound to a database) is needed only for `IndexWorker.qparser`.
+
+### 21.2. Inconsistencies in the application of `opts`
+
+* `opts.weightScheme` is taken into account by `search`, `searchWithExpansion`, `searchByGeo`; it is not taken into account by `searchByField`, `searchByLang`, `searchByExtension`, `searchByDateRange`, `searchBySize`, `searchCombined`, `searchByPath` (always `wsBM25`), or by `getMSetTermInfo`.
+* Native snippets are enabled per `opts` only in `search`, `searchWithExpansion`, `searchByGeo`.
+
+### 21.3. Functional gaps
+
+* Synonyms and spelling correction do not affect the query itself: the `FLAG_SYNONYM`/`FLAG_AUTO_SYNONYMS` flags are needed (synonyms), as well as applying `correctedQuery` in the calling code.
+* `searchCombined` with an empty `textQuery` does not work as “filters only”.
+* `indexFile` does not delete the stale document if the file has become unsuitable for indexing.
+* `smGeoProximity` in `search` is unreachable without `geoKeyMaker`.
+* `ofHtml`: no URI scheme check in `href`; `ofMarkdown`: no escaping.
+* `deleteByPathPrefix`: no protection against an empty prefix or against crossing directory boundaries.
+* `indexDirectoryIncremental`: no protection against mass deletion when the directory is inaccessible.
+* Exceptions from the query constructors are not translated into `XapianCppError`.
+* `stripMarkup`: simplistic tag parsing (a lone `<`, `>` in attributes, CDATA).
+
+### 21.4. Improvement ideas
+
+1. Normalize the path (`absolutePath` + `normalizedPath`) in one place before computing the hash.
+2. Add a `first`/`sortMode`/`scheme` parameter to `searchBy*`, or build them on a common `searchQueryEx`.
+3. Enable `FLAG_SYNONYM` in the `smBoolean`/`smFuzzy` modes via an option.
+4. A “mass deletion” lock: a threshold on the share of documents deleted in `indexDirectoryIncremental`.
+5. An explicit `w.closed` check in public procedures with a clear error message.
+
+---
+
+## 22. Alphabetical API Index
+
+| Name | Section |
+|------|---------|
 | `addGeoValue` | 14.1 |
-| `addQueryFields (внутр.)` | 4.2 |
+| `addQueryFields (internal)` | 4.2 |
 | `addSpelling` | 9.7 |
 | `addSynonym` | 9.7 |
-| `analyzeText (внутр.)` | 10.1 |
+| `analyzeText (internal)` | 10.1 |
 | `andNotQuery` | 10.3 |
 | `andQuery` | 10.3 |
 | `asSearchWorker` | 7.3 |
@@ -2010,15 +2010,15 @@ echo findDocIdByPath(idx, p)             # 0, если не проиндекси
 | `setMetadata` | 7.7 |
 | `shouldSkip` | 8.1 |
 | `shouldSkipDir` | 8.1 |
-| `SLOT_* / PREFIX_* (константы)` | 4.1, 4.2 |
+| `SLOT_* / PREFIX_* (constants)` | 4.1, 4.2 |
 | `SortMode` | 5.2 |
 | `sortResults` | 17 |
 | `stemWord` | 18 |
-| `stripMarkup (внутр.)` | 8.4 |
+| `stripMarkup (internal)` | 8.4 |
 | `SyncReport` | 5.8 |
 | `termExists` | 7.7 |
 | `topN` | 17 |
-| `translateXapian (шаблон)` | 6.1 |
+| `translateXapian (template)` | 6.1 |
 | `truncate` | 15.4 |
 | `utf16ToUtf8` | 8.3 |
 | `validateIndex` | 18 |
@@ -2029,4 +2029,5 @@ echo findDocIdByPath(idx, p)             # 0, если не проиндекси
 
 ---
 
-*Конец справочника.*
+*End of reference.*
+
